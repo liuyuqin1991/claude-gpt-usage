@@ -2,8 +2,6 @@
 .usage_cache.json
 usage_archive/*
 !usage_archive/README.md
-prompts/
-
 # Local tool configuration
 .claude/settings.local.json
 
