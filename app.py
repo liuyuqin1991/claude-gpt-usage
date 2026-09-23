@@ -1,0 +1,889 @@
+import json
+import os
+import re
+import sys
+import glob
+import shutil
+from collections import defaultdict
+from datetime import datetime, timezone, timedelta
+from flask import Flask, jsonify, send_file
+
+CST = timezone(timedelta(hours=8))
+APP_VERSION = "questions-v3-model-totals"
+
+# ---------------------------------------------------------------------------
+# 「对话数」= 我本人在聊天框提交的 question 数
+# 口径：中文提问 + 业务类斜杠命令；运维命令(/compact /model ...)、纯英文追问(continue)不计。
+# 噪声全部靠结构字段排除，不靠语种判定 —— 自动摘要/技能正文/子 agent 提示本身就是中文。
+# ---------------------------------------------------------------------------
+ZH_RE = re.compile(r"[一-鿿]")
+
+# Claude Code 自动注入、非本人输入的成对文本块
+AUTO_BLOCK_RE = re.compile(
+    r"<(system-reminder|ide_[a-z_]*|local-command-stdout|user-prompt-submit-hook|task-notification)>.*?</\1>",
+    re.DOTALL,
+)
+CMD_NAME_RE = re.compile(r"<command-name>([^<]*)</command-name>")
+CMD_ARGS_RE = re.compile(r"<command-args>([^<]*)</command-args>")
+
+# 运维/控制类斜杠命令：是操作不是提问，不计入 question
+OPS_COMMANDS = {
+    "compact", "clear", "model", "config", "cost", "status", "help", "resume",
+    "exit", "quit", "login", "logout", "doctor", "memory", "mcp", "hooks",
+    "permissions", "agents", "context", "usage", "todos", "tasks", "export",
+    "rewind", "statusline", "release-notes", "upgrade", "terminal-setup",
+    "vim", "privacy-settings", "install-github-app", "add-dir", "output-style",
+    "bug", "fast", "workflows", "sandbox",
+}
+
+# Codex 在每条提交前自动拼接的 IDE 上下文抬头
+CODEX_IDE_CTX_RE = re.compile(
+    r"^#\s*Context from my IDE setup:.*?##\s*My request for Codex:", re.DOTALL
+)
+
+
+def is_ops_command(name):
+    name = name.lstrip("/").strip()
+    return name in OPS_COMMANDS or name.startswith("switch-")
+
+
+def claude_question_text(entry):
+    """取出该条 user 记录里『我在聊天框敲的内容』；非本人提交返回 None。"""
+    if entry.get("type") != "user":
+        return None
+
+    # 结构过滤：子 agent 提示 / 技能正文注入 / compact 自动摘要 / 后台任务通知
+    if entry.get("isSidechain") or entry.get("isMeta") or entry.get("isCompactSummary"):
+        return None
+    if (entry.get("origin") or {}).get("kind") == "task-notification":
+        return None
+
+    content = entry.get("message", {}).get("content", "")
+    if isinstance(content, str):
+        raw = content
+    else:
+        # 只看 text 块，tool_result / image / document 一律不是提问
+        raw = "\n".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    if not raw.strip():
+        return None
+
+    cmd = CMD_NAME_RE.search(raw)
+    if cmd:
+        name = cmd.group(1).strip()
+        if is_ops_command(name):
+            return None
+        args = CMD_ARGS_RE.search(raw)
+        return f"{name} {args.group(1).strip()}".strip() if args else name
+
+    text = AUTO_BLOCK_RE.sub("", raw).strip()
+    if not text:
+        return None
+    # 残留未闭合的自动块 / 中断标记，都不是我敲的
+    if text.startswith("<") or text.startswith("[Request interrupted"):
+        return None
+    if not ZH_RE.search(text):
+        return None
+    return text
+
+
+def codex_question_text(payload):
+    """取出 Codex 一次聊天框提交的正文；非提问返回 None。"""
+    text = CODEX_IDE_CTX_RE.sub("", payload.get("message") or "").strip()
+    if not text or not ZH_RE.search(text):
+        return None
+    return text
+
+
+def codex_response_item_text(payload):
+    """解析新版 response_item/message 中的用户正文。
+
+    新版 Codex 日志把自动注入的 AGENTS/环境上下文和用户输入都记录为
+    role=user 消息，但通过 content_item_kinds 区分两者。
+    """
+    metadata = payload.get("internal_chat_message_metadata_passthrough") or {}
+    kinds = metadata.get("content_item_kinds") or []
+    if any(kind in {"agents_md.instructions", "environments.environment_context"}
+           for kind in kinds):
+        return None
+    content = payload.get("content") or []
+    if isinstance(content, str):
+        raw = content
+    else:
+        raw = "\n".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "input_text"
+        )
+    return codex_question_text({"message": raw})
+
+def to_cst(ts):
+    if not ts:
+        return ""
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt.astimezone(CST).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ts[:16].replace("T", " ")
+
+app = Flask(__name__)
+CLAUDE_DIR = os.path.expanduser("~/.claude/projects")
+CODEX_DIR = os.path.expanduser("~/.codex/sessions")
+ARCHIVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage_archive")
+CLAUDE_ARCHIVE_DIR = os.path.join(ARCHIVE_DIR, "claude", "projects")
+CODEX_ARCHIVE_DIR = os.path.join(ARCHIVE_DIR, "codex", "sessions")
+USAGE_MD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "use.md")
+MODEL_MD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model.md")
+PROMPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
+DASHBOARD_MD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.md")
+# 增量缓存：每个 jsonl 解析一次，按 (体积, mtime) 判断是否需要重解析。
+# 缓存单位是「文件」而不是「天」—— 实测有 28 个 Claude 会话文件横跨多天（最长 6 天），
+# 按天缓存无法正确失效；而 (message.id, requestId) 去重键和提问 uuid 都不跨文件出现，
+# 所以按文件缓存的结果与全量扫描逐字节等价。
+CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".usage_cache.json")
+CACHE_VERSION = APP_VERSION
+
+
+def empty_day():
+    return {
+        "conversations": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+        "codex_conversations": 0, "codex_input": 0, "codex_output": 0,
+        "codex_cache_read": 0, "codex_reasoning": 0, "codex_total": 0,
+    }
+
+
+def yesterday_str():
+    return (datetime.now(CST) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+# 单条提问落盘上限；超出的基本是粘贴进去的审核/复核意见，直接截断
+PROMPT_MAX_CHARS = 500
+PROMPT_FILES = {
+    "claude": ("prompt-claude.md", "Claude Code"),
+    "codex": ("prompt-codex.md", "Codex"),
+}
+
+def archive_jsonl_tree(src_root, dst_root):
+    if not os.path.isdir(src_root):
+        return
+
+    for src_path in glob.glob(os.path.join(src_root, "**", "*.jsonl"), recursive=True):
+        try:
+            rel_path = os.path.relpath(src_path, src_root)
+            dst_path = os.path.join(dst_root, rel_path)
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+
+            should_copy = not os.path.exists(dst_path)
+            if not should_copy:
+                src_stat = os.stat(src_path)
+                dst_stat = os.stat(dst_path)
+                should_copy = src_stat.st_size != dst_stat.st_size or src_stat.st_mtime > dst_stat.st_mtime
+
+            if should_copy:
+                shutil.copy2(src_path, dst_path)
+        except Exception:
+            continue
+
+def archive_logs():
+    archive_jsonl_tree(CLAUDE_DIR, CLAUDE_ARCHIVE_DIR)
+    archive_jsonl_tree(CODEX_DIR, CODEX_ARCHIVE_DIR)
+
+
+def file_stamp(path):
+    st = os.stat(path)
+    return "%d:%d" % (st.st_size, int(st.st_mtime))
+
+
+def load_cache():
+    try:
+        with open(CACHE_PATH, encoding="utf-8") as f:
+            cache = json.load(f)
+        if cache.get("version") != CACHE_VERSION:
+            return {}
+        return cache.get("files") or {}
+    except Exception:
+        return {}
+
+
+def save_cache(files, changed=True):
+    # 没有任何文件重解析时不必重写（整表 dump 是热路径上最贵的一步）
+    if not changed and os.path.exists(CACHE_PATH):
+        return
+    try:
+        tmp = CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": CACHE_VERSION, "files": files}, f)
+        os.replace(tmp, CACHE_PATH)
+    except Exception:
+        pass
+
+
+def parse_claude_file(jsonl_path):
+    """解析单个 Claude 会话文件，返回可缓存的中间结果（不含跨文件状态）。"""
+    session_id = os.path.splitext(os.path.basename(jsonl_path))[0]
+    session = {"id": session_id, "project": os.path.basename(os.path.dirname(jsonl_path)),
+               "messages": 0, "input": 0, "output": 0, "cache_read": 0, "last_active": ""}
+    days = defaultdict(empty_day)
+    model_totals = defaultdict(lambda: defaultdict(int))
+    prompt_records = {}
+    user_msgs = {}
+    uuid_to_parent = {}
+    last_question_uuid = None
+    seen_local = set()
+
+    try:
+        with open(jsonl_path, encoding="utf-8") as f:
+            lines = [json.loads(l) for l in f if l.strip()]
+    except Exception:
+        return None
+
+    for entry in lines:
+        if entry.get("uuid") and entry.get("parentUuid"):
+            uuid_to_parent[entry["uuid"]] = entry["parentUuid"]
+
+    for entry in lines:
+        ts = entry.get("timestamp", "")
+        try:
+            cst_dt = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(CST) if ts else None
+        except Exception:
+            cst_dt = None
+        day = cst_dt.strftime("%Y-%m-%d") if cst_dt else ""
+
+        if entry.get("type") == "user":
+            text = claude_question_text(entry)
+            if text:
+                uuid = entry.get("uuid")
+                user_msgs[uuid] = {"text": text, "ts": ts}
+                if uuid not in prompt_records:
+                    prompt_records[uuid] = {
+                        "source": "claude", "session": session_id, "ts": to_cst(ts),
+                        "text": text, "reply": "", "input": 0, "output": 0, "failed": False,
+                    }
+                last_question_uuid = uuid
+
+        elif entry.get("type") == "assistant" and entry.get("isApiErrorMessage"):
+            if last_question_uuid in prompt_records:
+                prompt_records[last_question_uuid]["failed"] = True
+
+        elif entry.get("type") == "assistant":
+            msg = entry.get("message", {})
+            usage = msg.get("usage", {})
+            inp = usage.get("input_tokens", 0)
+            out = usage.get("output_tokens", 0)
+            cr = usage.get("cache_read_input_tokens", 0)
+            cw = usage.get("cache_creation_input_tokens", 0)
+            if not (inp or out):
+                continue
+
+            msg_id = msg.get("id")
+            dedup_key = (msg_id, entry.get("requestId"))
+            if msg_id:
+                if dedup_key in seen_local:
+                    continue
+                seen_local.add(dedup_key)
+
+            session["input"] += inp
+            session["output"] += out
+            session["cache_read"] += cr
+            if ts:
+                session["last_active"] = to_cst(ts)
+            if day:
+                days[day]["input"] += inp
+                days[day]["output"] += out
+                days[day]["cache_read"] += cr
+                days[day]["cache_write"] += cw
+                model = msg.get("model") or entry.get("model") or "unknown"
+                model_totals[day][model] += inp + out + cr + cw
+
+            cur_uuid = entry.get("parentUuid")
+            key = None
+            for _ in range(200):
+                if not cur_uuid:
+                    break
+                if cur_uuid in user_msgs:
+                    key = cur_uuid
+                    break
+                cur_uuid = uuid_to_parent.get(cur_uuid)
+            if key and key in prompt_records:
+                record = prompt_records[key]
+                reply_text = summarize_response(msg.get("content", ""))
+                if reply_text and reply_text != "[代码实现]":
+                    existing = record["reply"]
+                    if existing and existing != "[代码实现]":
+                        record["reply"] = existing + " " + reply_text
+                    else:
+                        record["reply"] = reply_text
+                record["input"] += inp + cr + cw
+                record["output"] += out
+
+    return {
+        "session": session,
+        "days": dict(days),
+        "model_totals": {day: dict(totals) for day, totals in model_totals.items()},
+        "prompts": list(prompt_records.values()),
+    }
+
+
+def parse_codex_file(jsonl_path):
+    """解析单个 Codex 会话文件，返回可缓存的中间结果。"""
+    days = defaultdict(empty_day)
+    model_totals = defaultdict(lambda: defaultdict(int))
+    prompts = []
+    try:
+        with open(jsonl_path, encoding="utf-8") as f:
+            lines = []
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    lines.append(json.loads(line))
+                except Exception:
+                    continue
+    except Exception:
+        return None
+
+    failed_turns = set()
+    for entry in lines:
+        payload = entry.get("payload") or {}
+        if entry.get("type") == "event_msg" and payload.get("type") == "task_complete":
+            if payload.get("error") is not None or payload.get("last_agent_message") is None:
+                failed_turns.add(payload.get("turn_id"))
+
+    current_turn = None
+    current_model = "unknown"
+    current_record = None
+    seen_in_turn = set()
+    for entry in lines:
+        payload = entry.get("payload", {})
+        if entry.get("type") == "turn_context":
+            current_turn = (payload or {}).get("turn_id")
+            current_model = (payload or {}).get("model") or "unknown"
+            current_record = None
+            continue
+
+        is_event_user = entry.get("type") == "event_msg" and payload.get("type") == "user_message"
+        is_response_user = (entry.get("type") == "response_item"
+                            and payload.get("type") == "message"
+                            and payload.get("role") == "user")
+        if is_event_user or is_response_user:
+            if is_response_user:
+                metadata = payload.get("internal_chat_message_metadata_passthrough") or {}
+                current_turn = metadata.get("turn_id") or current_turn
+                text = codex_response_item_text(payload)
+            else:
+                text = codex_question_text(payload)
+            if not text:
+                continue
+            if (current_turn, text) in seen_in_turn:
+                continue
+            seen_in_turn.add((current_turn, text))
+            current_record = {
+                "source": "codex", "ts": to_cst(entry.get("timestamp", "")), "text": text,
+                "reply": "", "input": 0, "output": 0, "failed": current_turn in failed_turns,
+            }
+            prompts.append(current_record)
+            continue
+
+        if entry.get("type") != "event_msg" or payload.get("type") != "token_count":
+            continue
+
+        ts = entry.get("timestamp", "")
+        try:
+            cst_dt = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(CST) if ts else None
+        except Exception:
+            cst_dt = None
+        if not cst_dt:
+            continue
+
+        usage = (payload.get("info") or {}).get("last_token_usage") or {}
+        if current_record is not None:
+            current_record["input"] += usage.get("input_tokens", 0)
+            current_record["output"] += usage.get("output_tokens", 0)
+        day = cst_dt.strftime("%Y-%m-%d")
+        days[day]["codex_input"] += usage.get("input_tokens", 0)
+        days[day]["codex_output"] += usage.get("output_tokens", 0)
+        days[day]["codex_cache_read"] += usage.get("cached_input_tokens", 0)
+        days[day]["codex_reasoning"] += usage.get("reasoning_output_tokens", 0)
+        days[day]["codex_total"] += usage.get("total_tokens", 0)
+        model_totals[day][current_model] += usage.get("total_tokens", 0)
+
+    return {
+        "days": dict(days),
+        "model_totals": {day: dict(totals) for day, totals in model_totals.items()},
+        "prompts": prompts,
+    }
+
+def recorded_usage_dates():
+    dates = set()
+    if not os.path.exists(USAGE_MD):
+        return dates
+
+    try:
+        with open(USAGE_MD, encoding="utf-8") as f:
+            for line in f:
+                match = re.match(r"\|\s*(\d{4}-\d{2}-\d{2})\s*\|", line)
+                if match:
+                    dates.add(match.group(1))
+    except Exception:
+        pass
+    return dates
+
+
+def load_model_usage():
+    """读取已落盘的模型日汇总，供页面快速构建悬停排行。"""
+    daily = defaultdict(dict)
+    if not os.path.exists(MODEL_MD):
+        return daily
+
+    try:
+        with open(MODEL_MD, encoding="utf-8") as f:
+            for line in f:
+                match = re.match(r"\|\s*(\d{4}-\d{2}-\d{2})\s*\|\s*([^|]+?)\s*\|\s*(\d+)\s*\|", line)
+                if match:
+                    day, model, total = match.groups()
+                    daily[day][model] = int(total)
+    except Exception:
+        pass
+    return daily
+
+
+def display_model_usage(day, saved_model_totals, current_model_totals):
+    """历史日期使用落盘快照，当天使用本次扫描的实时模型汇总。"""
+    today = datetime.now(CST).strftime("%Y-%m-%d")
+    source = current_model_totals if day == today else saved_model_totals
+    return source.get(day, {})
+
+
+def recorded_model_dates():
+    return set(load_model_usage().keys())
+
+def has_usage(row):
+    return any(row.get(key, 0) for key in (
+        "conversations",
+        "input",
+        "output",
+        "cache_read",
+        "cache_write",
+        "codex_conversations",
+        "codex_input",
+        "codex_output",
+        "codex_cache_read",
+        "codex_reasoning",
+        "codex_total",
+    ))
+
+def format_daily_usage_rows(record_date, row):
+    claude_conversations = row.get("conversations", 0)
+    claude_input = row.get("input", 0)
+    claude_output = row.get("output", 0)
+    claude_cache = row.get("cache_read", 0) + row.get("cache_write", 0)
+    claude_total = claude_input + claude_output + claude_cache
+
+    codex_conversations = row.get("codex_conversations", 0)
+    codex_input = row.get("codex_input", 0)
+    codex_output = row.get("codex_output", 0)
+    codex_cache = row.get("codex_cache_read", 0)
+    codex_total = row.get("codex_total", 0) or (
+        codex_input + codex_output + codex_cache + row.get("codex_reasoning", 0)
+    )
+
+    return [
+        f"| {record_date} | Claude Code | {claude_conversations} | {claude_input} | {claude_output} | {claude_cache} | {claude_total} |\n",
+        f"| {record_date} | Codex | {codex_conversations} | {codex_input} | {codex_output} | {codex_cache} | {codex_total} |\n",
+    ]
+
+def append_pending_usage_records(daily):
+    today = datetime.now(CST).strftime("%Y-%m-%d")
+    recorded_dates = recorded_usage_dates()
+    latest_recorded_date = max(recorded_dates) if recorded_dates else None
+    pending_dates = [
+        day for day in sorted(daily.keys())
+        if day < today
+        and day not in recorded_dates
+        and (latest_recorded_date is None or day > latest_recorded_date)
+        and has_usage(daily[day])
+    ]
+    if not pending_dates:
+        return
+
+    os.makedirs(os.path.dirname(USAGE_MD), exist_ok=True)
+    needs_header = not os.path.exists(USAGE_MD) or os.path.getsize(USAGE_MD) == 0
+    with open(USAGE_MD, "a", encoding="utf-8", newline="\n") as f:
+        if needs_header:
+            f.write("# Daily Usage\n\n")
+            f.write("| Date | Tool | Conversations | Input Tokens | Output Tokens | Cache Tokens | Total Tokens |\n")
+            f.write("| --- | --- | ---: | ---: | ---: | ---: | ---: |\n")
+        for day in pending_dates:
+            f.writelines(format_daily_usage_rows(day, daily[day]))
+
+
+def append_pending_model_records(model_totals):
+    """按 use.md 的增量规则，把昨天及更早的模型 Token 快照追加到 model.md。"""
+    today = datetime.now(CST).strftime("%Y-%m-%d")
+    recorded_dates = recorded_model_dates()
+    latest_recorded_date = max(recorded_dates) if recorded_dates else None
+    pending_dates = [
+        day for day in sorted(model_totals.keys())
+        if day < today
+        and day not in recorded_dates
+        and (latest_recorded_date is None or day > latest_recorded_date)
+        and any(model_totals[day].values())
+    ]
+    if not pending_dates:
+        return
+
+    needs_header = not os.path.exists(MODEL_MD) or os.path.getsize(MODEL_MD) == 0
+    with open(MODEL_MD, "a", encoding="utf-8", newline="\n") as f:
+        if needs_header:
+            f.write("# Daily Model Usage\n\n")
+            f.write("| Date | Model | Total Tokens |\n")
+            f.write("| --- | --- | ---: |\n")
+        for day in pending_dates:
+            for model, total in sorted(model_totals[day].items(), key=lambda item: item[1], reverse=True):
+                f.write(f"| {day} | {model} | {total} |\n")
+
+def write_daily_prompt_files(prompts):
+    """按天落盘我的提问记录（不含 AI 回答）。
+
+    生成时机与 use.md 一致：只处理「昨天及更早」的日期，已生成过的文件不重写，
+    所以每天首次打开页面时自然补出前一天的记录。
+    """
+    today = datetime.now(CST).strftime("%Y-%m-%d")
+    grouped = defaultdict(list)
+    for item in prompts:
+        day = item["ts"][:10]
+        if len(day) == 10 and day < today:
+            grouped[(day, item["source"])].append(item)
+
+    written = 0
+    for (day, source), items in sorted(grouped.items()):
+        if source not in PROMPT_FILES:
+            continue
+        filename, title = PROMPT_FILES[source]
+        path = os.path.join(PROMPTS_DIR, day, filename)
+        if os.path.exists(path):
+            continue
+
+        items.sort(key=lambda x: x["ts"])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("# %s %s 我的提问\n\n" % (day, title))
+            f.write("> 共 %d 条；仅本人在聊天框提交的内容，不含 AI 回答，单条超 %d 字截断。\n\n"
+                    % (len(items), PROMPT_MAX_CHARS))
+            for idx, item in enumerate(items, 1):
+                text = item["text"]
+                if len(text) > PROMPT_MAX_CHARS:
+                    text = text[:PROMPT_MAX_CHARS].rstrip() + "…"
+                f.write("## %d. %s\n\n%s\n\n" % (idx, item["ts"][11:16], text.strip()))
+        written += 1
+    return written
+
+def rewrite_usage_records(daily):
+    """按当前口径整表重算 use.md，原文件备份为 use.md.bak。口径变更后执行一次即可。"""
+    today = datetime.now(CST).strftime("%Y-%m-%d")
+    days = [d for d in sorted(daily) if d < today and has_usage(daily[d])]
+
+    if os.path.exists(USAGE_MD):
+        shutil.copy2(USAGE_MD, USAGE_MD + ".bak")
+
+    with open(USAGE_MD, "w", encoding="utf-8", newline="\n") as f:
+        f.write("# Daily Usage\n\n")
+        f.write("| Date | Tool | Conversations | Input Tokens | Output Tokens | Cache Tokens | Total Tokens |\n")
+        f.write("| --- | --- | ---: | ---: | ---: | ---: | ---: |\n")
+        for day in days:
+            f.writelines(format_daily_usage_rows(day, daily[day]))
+    return len(days)
+
+def write_dashboard(daily, total_sessions):
+    """把卡片口径的汇总落到 dashboard.md，作为人可读的快照。
+
+    截止到昨天，与页面卡片完全同源；每次访问覆盖重写。
+    """
+    s = build_summary(daily, total_sessions)
+    cutoff = s["cutoff_date"]
+    cost_in = (s["claude_input"] * 3 + s["total_cache_read"] * 0.3 + s["total_cache_write"] * 3.75) / 1e6
+    cost_out = s["total_output"] * 15 / 1e6
+
+    lines = [
+        "# Dashboard 汇总\n\n",
+        "> 统计区间：%s ~ %s（含昨天，不含今天）\n" % (s["first_date"], cutoff),
+        "> 口径 %s，Claude + Codex 全含；每次打开页面按增量重算后覆盖本文件。\n\n" % APP_VERSION,
+        "| 指标 | 数值 | 明细 |\n",
+        "| --- | ---: | --- |\n",
+        "| 总提问次数 | %d | Claude %d / Codex %d，共 %d 个会话 |\n" % (
+            s["total_prompts"], s["total_conversations"], s["total_codex_conversations"], s["total_sessions"]),
+        "| 总输入 Token | %d | Claude %d / Codex %d（净输入，Codex 原始值 %d 含缓存），缓存命中 %d，≈ $%.2f |\n" % (
+            s["total_input"], s["claude_input"], s["codex_input"], s["codex_input_raw"],
+            s["total_cache_read"], cost_in),
+        "| 总输出 Token | %d | Claude %d / Codex %d，缓存写入 %d，≈ $%.2f |\n" % (
+            s["total_output"], s["claude_output"], s["codex_output"], s["total_cache_write"], cost_out),
+        "| 活跃天数 | %d | Claude %d / Codex %d，首次使用 %s |\n" % (
+            s["active_days"], s["claude_active_days"], s["codex_active_days"], s["first_date"]),
+    ]
+    try:
+        with open(DASHBOARD_MD, "w", encoding="utf-8", newline="\n") as f:
+            f.writelines(lines)
+    except Exception:
+        pass
+
+
+def summarize_response(content):
+    if isinstance(content, list):
+        parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+        text = "\n".join(parts)
+    else:
+        text = str(content)
+
+    has_code = "```" in text
+
+    # remove code blocks
+    text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    # remove html tags
+    text = re.sub(r"<[^>]+>", "", text)
+    # remove markdown bold/italic markers
+    text = re.sub(r"\*{1,2}([^*]+)\*{1,2}", r"\1", text)
+    # remove markdown headers
+    text = re.sub(r"^#{1,3}\s+", "", text, flags=re.MULTILINE)
+    # remove bullet list markers
+    text = re.sub(r"^\s*[-*]\s+", "", text, flags=re.MULTILINE)
+    # remove numbered list markers
+    text = re.sub(r"^\s*\d+\.\s+", "", text, flags=re.MULTILINE)
+    # remove inline code
+    text = re.sub(r"`[^`]+`", "", text)
+    # collapse blank lines
+    text = re.sub(r"\n{2,}", "\n", text).strip()
+
+    if not text:
+        return ""
+
+    ascii_ratio = sum(1 for c in text if ord(c) < 128) / len(text)
+    if ascii_ratio > 0.85:
+        return ""
+
+    # keep only non-empty lines
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+
+    # prefer lines with Chinese characters (conversational content)
+    zh_lines = [l for l in lines if any('一' <= c <= '鿿' for c in l)]
+    picked = zh_lines if zh_lines else lines
+
+    # take up to 4 lines, each capped at 60 chars
+    result_lines = []
+    for l in picked:
+        if len(result_lines) >= 4:
+            break
+        result_lines.append(l[:60] + ("…" if len(l) > 60 else ""))
+
+    result = "\n".join(result_lines)
+    if has_code:
+        result += "　[含代码]"
+    return result
+
+def collapse_failed_resubmissions(prompts):
+    """同一条提问因为报错反复提交，只算一次。
+
+    两端同一条规则：按时间排序后，若相邻两条内容完全相同、且前一条没拿到任何有效回复
+    （Codex 的 turn 报错 / Claude 的 isApiErrorMessage / 压根没有回复），则丢掉前一条，
+    保留最后那次（通常是终于成功的一次）。
+
+    注意只在「前一条没回复」时才合并。相邻同文但两次都拿到了各自不同回答的，是真的问了
+    两次（例如连着两次「截图」问的是不同东西），必须各计一次，不能按内容盲去重。
+    """
+    for item in prompts:
+        if item["source"] == "claude" and item["output"] == 0:
+            item["failed"] = True
+
+    kept = []
+    for item in sorted(prompts, key=lambda x: (x["source"], x["ts"])):
+        if (kept
+                and kept[-1]["source"] == item["source"]
+                and kept[-1]["text"] == item["text"]
+                and kept[-1].get("failed")):
+            kept[-1] = item
+            continue
+        kept.append(item)
+    return kept
+
+def load_data():
+    archive_logs()
+
+    cache = load_cache()
+    fresh = {}
+    reparsed = 0
+
+    claude_files = sorted(glob.glob(os.path.join(CLAUDE_ARCHIVE_DIR, "**", "*.jsonl"), recursive=True))
+    codex_files = sorted(glob.glob(os.path.join(CODEX_ARCHIVE_DIR, "**", "*.jsonl"), recursive=True))
+
+    claude_parts = []
+    codex_parts = []
+    for path, kind, bucket in ([(p, "claude", claude_parts) for p in claude_files] +
+                               [(p, "codex", codex_parts) for p in codex_files]):
+        try:
+            stamp = file_stamp(path)
+        except Exception:
+            continue
+        hit = cache.get(path)
+        if hit and hit.get("stamp") == stamp:
+            fresh[path] = hit
+            bucket.append(hit["data"])
+            continue
+        data = parse_claude_file(path) if kind == "claude" else parse_codex_file(path)
+        if data is None:
+            continue
+        reparsed += 1
+        fresh[path] = {"stamp": stamp, "data": data}
+        bucket.append(data)
+
+    # 缓存内容变化（重解析过、或有文件被删导致条目要清理）时才落盘
+    save_cache(fresh, changed=bool(reparsed) or len(fresh) != len(cache))
+
+    daily = defaultdict(empty_day)
+    model_totals = defaultdict(lambda: defaultdict(int))
+    sessions = []
+    prompts = []
+
+    for data in claude_parts:
+        sessions.append(dict(data["session"]))
+        for day, vals in data["days"].items():
+            tgt = daily[day]
+            for k in ("input", "output", "cache_read", "cache_write"):
+                tgt[k] += vals[k]
+        for day, totals in data.get("model_totals", {}).items():
+            for model, total in totals.items():
+                model_totals[day][model] += total
+        prompts.extend(dict(p) for p in data["prompts"])
+
+    for data in codex_parts:
+        for day, vals in data["days"].items():
+            tgt = daily[day]
+            for k in ("codex_input", "codex_output", "codex_cache_read", "codex_reasoning", "codex_total"):
+                tgt[k] += vals[k]
+        for day, totals in data.get("model_totals", {}).items():
+            for model, total in totals.items():
+                model_totals[day][model] += total
+        prompts.extend(dict(p) for p in data["prompts"])
+
+    prompts = collapse_failed_resubmissions(prompts)
+
+    # 每日/每会话的提问数一律从最终列表反推，保证「对话数 == 提示词条数」是结构性成立的
+    cutoff = yesterday_str()
+    session_counts = defaultdict(int)
+    for item in prompts:
+        day = item["ts"][:10]
+        if len(day) == 10:
+            key = "conversations" if item["source"] == "claude" else "codex_conversations"
+            daily[day][key] += 1
+        if item["source"] == "claude":
+            session_counts[item["session"]] += 1
+    for session in sessions:
+        session["messages"] = session_counts.get(session["id"], 0)
+    sessions = [s for s in sessions if s["messages"] > 0]
+
+    # 会话数与其他卡片同口径：只数「昨天及更早」有提问的会话
+    claude_sessions = len({i["session"] for i in prompts
+                           if i["source"] == "claude" and i["ts"][:10] <= cutoff})
+    codex_sessions = sum(1 for data in codex_parts
+                         if any(p["ts"][:10] <= cutoff for p in data["prompts"]))
+
+    append_pending_usage_records(daily)
+    append_pending_model_records(model_totals)
+    write_daily_prompt_files(prompts)
+
+    # 落盘之后再统一截断，接口和 prompts/*.md 保持同一上限
+    for item in prompts:
+        if len(item["text"]) > PROMPT_MAX_CHARS:
+            item["text"] = item["text"][:PROMPT_MAX_CHARS].rstrip() + "…"
+
+    sessions.sort(key=lambda x: x["last_active"], reverse=True)
+    prompts.sort(key=lambda x: x["ts"], reverse=True)
+    saved_model_totals = load_model_usage()
+    # Codex 的 input_tokens 含缓存，剥离出净输入才能和 Claude 的 input 同口径比较
+    daily_list = [dict(
+        {"date": k},
+        codex_input_net=max(0, v["codex_input"] - v["codex_cache_read"]),
+        models=[{"name": name, "total": total} for name, total in
+                sorted(display_model_usage(k, saved_model_totals, model_totals).items(),
+                       key=lambda item: item[1], reverse=True)],
+        **v,
+    )
+                  for k, v in sorted(daily.items(), reverse=True)]
+
+    summary = build_summary(daily, claude_sessions + codex_sessions, reparsed)
+    write_dashboard(daily, claude_sessions + codex_sessions)
+
+    return {
+        "summary": summary,
+        "daily": daily_list,
+        "sessions": sessions[:50],
+        "prompts": prompts,
+    }
+
+
+def build_summary(daily, total_sessions, reparsed=0):
+    """卡片口径：只统计「昨天及更早」，且 Claude + Codex 全含。
+
+    token 一律从 daily 反推 —— sessions 只装 Claude，且被 messages>0 过滤掉了
+    「有消耗但无中文提问」的会话，用它汇总会同时漏掉 Codex 和那部分 Claude。
+    """
+    cutoff = yesterday_str()
+    days = {d: v for d, v in daily.items() if d <= cutoff}
+
+    claude_input = sum(v["input"] for v in days.values())
+    claude_output = sum(v["output"] for v in days.values())
+    cache_read = sum(v["cache_read"] for v in days.values())
+    cache_write = sum(v["cache_write"] for v in days.values())
+    # Codex 的 input_tokens 已含缓存（cached_input_tokens 是其子集）
+    codex_input = sum(v["codex_input"] for v in days.values())
+    codex_cache_read = sum(v["codex_cache_read"] for v in days.values())
+    # 与 Claude 同口径的净输入：把缓存部分剥离出来
+    codex_input_net = max(0, codex_input - codex_cache_read)
+    codex_output = sum(v["codex_output"] for v in days.values()) + sum(v["codex_reasoning"] for v in days.values())
+
+    return {
+        "app_version": APP_VERSION,
+        "app_file": __file__,
+        "cwd": os.getcwd(),
+        "archive_dir": ARCHIVE_DIR,
+        "cutoff_date": cutoff,
+        "reparsed_files": reparsed,
+        "total_conversations": sum(v["conversations"] for v in days.values()),
+        "total_codex_conversations": sum(v["codex_conversations"] for v in days.values()),
+        "total_prompts": sum(v["conversations"] + v["codex_conversations"] for v in days.values()),
+        "total_sessions": total_sessions,
+        # 净输入与缓存互不重叠，两张卡加起来不会把缓存算两遍
+        "total_input": claude_input + codex_input_net,
+        "total_output": claude_output + codex_output,
+        "total_cache_read": cache_read + codex_cache_read,
+        "total_cache_write": cache_write,
+        "claude_input": claude_input,
+        "claude_output": claude_output,
+        "codex_input": codex_input_net,
+        "codex_input_raw": codex_input,
+        "codex_output": codex_output,
+        "active_days": len(days),
+        # 当天该工具有任何记录（提问或 token）就算一个活跃日；两者并集 == active_days
+        "claude_active_days": sum(1 for v in days.values() if v["conversations"]
+                                  or v["input"] or v["output"] or v["cache_read"] or v["cache_write"]),
+        "codex_active_days": sum(1 for v in days.values() if v["codex_conversations"]
+                                 or v["codex_input"] or v["codex_output"] or v["codex_cache_read"]),
+        "first_date": min(days.keys()) if days else "-",
+    }
+
+
+@app.route("/api/stats")
+def stats():
+    return jsonify(load_data())
+
+@app.route("/")
+def index():
+    return send_file("index.html")
+
+if __name__ == "__main__":
+    if "--rewrite-usage" in sys.argv:
+        rows = {r["date"]: r for r in load_data()["daily"]}
+        print("use.md 已按当前口径重写：%d 天（原文件备份为 use.md.bak）" % rewrite_usage_records(rows))
+    else:
+        print("Claude Code 统计面板已启动: http://localhost:5678")
+        app.run(port=5678, debug=False)

@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>Claude Code 使用统计</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0f172a;color:#f1f5f9}
+.header{background:#1e293b;padding:20px 32px;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center}
+.header h1{font-size:20px;font-weight:600;color:#f1f5f9}
+.header p{color:#cbd5e1;font-size:13px;margin-top:4px}
+button.refresh{padding:7px 16px;background:#3b82f6;border:none;border-radius:6px;color:#fff;font-size:13px;cursor:pointer}
+button.refresh:hover{background:#2563eb}
+.container{max-width:1300px;margin:0 auto;padding:24px 16px}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:24px}
+.card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:20px}
+.card .label{font-size:12px;color:#94a3b8;text-transform:uppercase;letter-spacing:.05em}
+.card .value{font-size:28px;font-weight:700;color:#f1f5f9;margin-top:6px;line-height:36px;height:36px;display:flex;align-items:baseline;gap:12px}
+.card .money{font-size:14px;font-weight:400;color:#94a3b8;line-height:1}
+.card .sub{font-size:12px;margin-top:10px;padding-top:9px;border-top:1px solid #2a3a52;display:flex;justify-content:space-between;align-items:baseline;gap:12px;white-space:nowrap}
+.split{font-variant-numeric:tabular-nums;letter-spacing:.01em;white-space:nowrap}
+.split .cc{color:#38bdf8}
+.split .cx{color:#c084fc}
+.split .sep{color:#475569;margin:0 5px}
+.card .aux{color:#64748b;margin-left:auto}
+.legend{display:flex;align-items:center;gap:12px;font-size:11px;color:#64748b;margin-top:6px}
+.legend i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px;vertical-align:middle}
+.section{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:20px;margin-bottom:20px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;padding:8px 12px;color:#94a3b8;font-weight:500;border-bottom:1px solid #334155;position:sticky;top:0;background:#1e293b;z-index:1}
+td{padding:10px 12px;border-bottom:1px solid #1a2744;color:#e2e8f0;vertical-align:top}
+tr:hover td{background:#0f172a}
+.badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:500}
+.bi{background:#1e3a5f;color:#60a5fa}
+.bo{background:#1a3a2a;color:#4ade80}
+.bc{background:#2d1f3d;color:#c084fc}
+.bar-wrap{background:#0f172a;border-radius:4px;height:6px;margin-top:6px;min-width:80px}
+.bar{height:6px;border-radius:4px;background:#3b82f6}
+.usage-meta{display:flex;justify-content:space-between;gap:8px;font-size:11px;margin-top:2px;white-space:nowrap}
+.usage-total{color:#cbd5e1}
+.usage-split{color:#94a3b8;text-align:right}
+.total-cell{position:relative;cursor:help}
+.model-tooltip{position:absolute;z-index:10;left:50%;bottom:calc(100% + 46px);transform:translateX(-50%);width:270px;padding:12px;background:#172033;border:1px solid #475569;border-radius:6px;box-shadow:0 12px 28px rgba(0,0,0,.35);opacity:0;visibility:hidden;pointer-events:none;transition:opacity .15s ease,visibility .15s ease}
+.total-cell:hover .model-tooltip,.total-cell:focus-within .model-tooltip{opacity:1;visibility:visible}
+.model-tooltip::after{content:'';position:absolute;left:50%;top:100%;width:10px;height:10px;background:#172033;border-right:1px solid #475569;border-bottom:1px solid #475569;transform:translate(-50%,-6px) rotate(45deg)}
+.model-tooltip-title{position:relative;z-index:1;color:#cbd5e1;font-size:11px;margin-bottom:8px}
+.model-rank{position:relative;z-index:1;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:baseline;padding:4px 0;font-size:12px}
+.model-rank-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e2e8f0}
+.model-rank-total{font-variant-numeric:tabular-nums;color:#fbbf24;white-space:nowrap}
+.model-tooltip-empty{color:#94a3b8;font-size:12px}
+.tabs{display:flex;gap:8px;margin-bottom:16px}
+.tab{padding:6px 14px;border-radius:6px;font-size:13px;cursor:pointer;border:1px solid #334155;background:transparent;color:#cbd5e1}
+.tab.active{background:#3b82f6;border-color:#3b82f6;color:#fff}
+.tab-content{display:none}
+.tab-content.active{display:block}
+.prompt-text{max-width:600px;word-break:break-all;white-space:pre-wrap;font-size:12px;color:#cbd5e1;line-height:1.5}
+.filters{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+.filters input,.filters select{background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;font-size:13px;padding:6px 10px;font-family:inherit}
+.filters input:focus,.filters select:focus{outline:none;border-color:#3b82f6}
+.filters input[type=text]{width:260px}
+.filters .btn{padding:6px 14px;background:transparent;border:1px solid #334155;border-radius:6px;color:#cbd5e1;font-size:13px;cursor:pointer}
+.filters .btn:hover{background:#0f172a;border-color:#475569}
+.filters .count{font-size:12px;color:#94a3b8;margin-left:auto}
+.pager{display:flex;gap:8px;align-items:center;justify-content:center;margin-top:16px;font-size:13px;color:#cbd5e1}
+.pager button{padding:5px 12px;background:transparent;border:1px solid #334155;border-radius:6px;color:#cbd5e1;font-size:13px;cursor:pointer}
+.pager button:hover:not(:disabled){background:#0f172a;border-color:#475569}
+.pager button:disabled{opacity:.35;cursor:not-allowed}
+.pager input{width:56px;text-align:center;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;font-size:13px;padding:5px;font-family:inherit}
+.empty{padding:32px;text-align:center;color:#64748b;font-size:13px}
+</style>
+</head>
+<body>
+<div class="header">
+  <div>
+    <h1>Claude Code / Codex使用统计</h1>
+    <p id="updated">加载中...</p>
+    <div class="legend"><span><i style="background:#38bdf8"></i>Claude</span><span><i style="background:#c084fc"></i>Codex</span></div>
+  </div>
+  <button class="refresh" onclick="load()">刷新数据</button>
+</div>
+<div class="container">
+  <div class="cards" id="cards"><div style="color:#64748b">加载中...</div></div>
+  <div class="section">
+    <div class="tabs">
+      <button class="tab active" onclick="switchTab('daily')">每日统计</button>
+      <button class="tab" onclick="switchTab('replies')">问答记录</button>
+    </div>
+    <div id="daily" class="tab-content active"></div>
+    <div id="replies" class="tab-content"></div>
+  </div>
+</div>
+<script>
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['daily','replies'][i]===name));
+  document.querySelectorAll('.tab-content').forEach(t=>t.classList.remove('active'));
+  document.getElementById(name).classList.add('active');
+}
+// 逐级进位：满 5 位数就升一档单位，避免出现 XXXXX万 这种难读的数
+// 判断用四舍五入后的值，否则 99999999 会显示成 10000.0万
+function fmt(n){
+  if(n<1e4) return String(n);
+  if(n<1e8 && +(n/1e4).toFixed(1)<1e4) return (n/1e4).toFixed(1)+'万';
+  return (n/1e8).toFixed(1)+'亿';
+}
+// Claude 蓝 / Codex 紫，全站统一的双值写法
+function split(a,b){return `<span class="split"><span class="cc">${a}</span><span class="sep">/</span><span class="cx">${b}</span></span>`}
+function pair(a,b){return split(fmt(a||0),fmt(b||0))}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
+function usagePercentages(claudeTotal,codexTotal){
+  const total=claudeTotal+codexTotal;
+  const totalPct=total/2e8*100;
+  if(totalPct<=100){
+    return {
+      total:Math.round(totalPct),
+      claude:(claudeTotal/2e8*100).toFixed(2),
+      codex:(codexTotal/2e8*100).toFixed(2)
+    };
+  }
+  const claudePct=Math.round(claudeTotal/total*10000)/100;
+  return {total:100,claude:claudePct.toFixed(2),codex:(100-claudePct).toFixed(2)};
+}
+function modelTooltip(models){
+  const rows=(models||[]).map(m=>`<div class="model-rank"><span class="model-rank-name" title="${esc(m.name)}">${esc(m.name)}</span><span class="model-rank-total">${fmt(m.total)}</span></div>`).join('');
+  return `<div class="model-tooltip" role="tooltip"><div class="model-tooltip-title">按模型 · 总 Token</div>${rows||'<div class="model-tooltip-empty">暂无模型数据</div>'}</div>`;
+}
+
+function load() {
+  fetch('/api/stats').then(r=>r.json()).then(d=>{
+    const s=d.summary;
+    document.getElementById('updated').textContent=
+      '统计截止 '+s.cutoff_date+' · 最后更新 '+new Date().toLocaleString('zh-CN');
+    const sp=split;
+    document.getElementById('cards').innerHTML=`
+      <div class="card"><div class="label">总提问次数</div><div class="value">${s.total_prompts}</div><div class="sub">${sp(s.total_conversations,s.total_codex_conversations)}<span class="aux">${s.total_sessions} 会话</span></div></div>
+      <div class="card"><div class="label">总输入 Token</div><div class="value">${fmt(s.total_input)}<span class="money">≈ $${((s.claude_input*3+s.total_cache_read*0.3+s.total_cache_write*3.75)/1e6).toFixed(2)}</span></div><div class="sub">${sp(fmt(s.claude_input),fmt(s.codex_input))}<span class="aux">命中 ${fmt(s.total_cache_read)}</span></div></div>
+      <div class="card"><div class="label">总输出 Token</div><div class="value">${fmt(s.total_output)}<span class="money">≈ $${(s.total_output*15/1e6).toFixed(2)}</span></div><div class="sub">${sp(fmt(s.claude_output),fmt(s.codex_output))}<span class="aux">写入 ${fmt(s.total_cache_write)}</span></div></div>
+      <div class="card"><div class="label">活跃天数</div><div class="value">${s.active_days}</div><div class="sub">${sp(s.claude_active_days,s.codex_active_days)}<span class="aux">首次 ${s.first_date}</span></div></div>
+    `;
+
+    document.getElementById('daily').innerHTML='<table><thead><tr><th>日期</th><th>对话数</th><th>输入 Token</th><th>输出 Token</th><th>缓存命中</th><th>总 Token</th><th style="min-width:120px">使用量</th></tr></thead><tbody>'+
+      d.daily.map(r=>{
+        const claudeTotal=r.input+r.output+r.cache_read+r.cache_write;
+        const codexTotal=r.codex_total||0;
+        const total=claudeTotal+codexTotal;
+        const usage=usagePercentages(claudeTotal,codexTotal);
+        const pct=usage.total;
+        const claudePct=usage.claude;
+        const codexPct=usage.codex;
+        return `<tr><td>${r.date}</td><td>${pair(r.conversations,r.codex_conversations)}</td><td>${pair(r.input,r.codex_input_net)}</td><td>${pair(r.output,r.codex_output)}</td><td>${pair(r.cache_read,r.codex_cache_read)}</td><td class="total-cell"><strong style="color:#fbbf24">${fmt(total)}</strong>${modelTooltip(r.models)}</td><td><div class="bar-wrap"><div class="bar" style="width:${pct}%"></div></div><div class="usage-meta"><span class="usage-total">${pct}%</span><span class="usage-split">${split(claudePct+'%',codexPct+'%')}</span></div></td></tr>`;
+      }).join('')+
+      '</tbody></table>';
+
+    ALL_PROMPTS=d.prompts;
+    buildPromptTab();
+  });
+}
+
+// ---- 问答记录：筛选 + 分页 ----
+const PAGE_SIZE=50;
+let ALL_PROMPTS=[];
+const PF={q:'',date:'',src:'',page:1};
+
+function buildPromptTab(){
+  document.getElementById('replies').innerHTML=`
+    <div class="filters">
+      <input type="text" id="f-q" placeholder="搜索提示词内容" value="${esc(PF.q)}">
+      <input type="date" id="f-date" value="${PF.date}">
+      <select id="f-src">
+        <option value="">全部来源</option>
+        <option value="claude">Claude Code</option>
+        <option value="codex">Codex</option>
+      </select>
+      <button class="btn" id="f-reset">重置</button>
+      <span class="count" id="f-count"></span>
+    </div>
+    <div id="p-table"></div>
+    <div class="pager" id="p-pager"></div>`;
+
+  document.getElementById('f-src').value=PF.src;
+  const onFilter=()=>{
+    PF.q=document.getElementById('f-q').value.trim();
+    PF.date=document.getElementById('f-date').value;
+    PF.src=document.getElementById('f-src').value;
+    PF.page=1;
+    renderPrompts();
+  };
+  document.getElementById('f-q').addEventListener('input',onFilter);
+  document.getElementById('f-date').addEventListener('change',onFilter);
+  document.getElementById('f-src').addEventListener('change',onFilter);
+  document.getElementById('f-reset').addEventListener('click',()=>{
+    PF.q='';PF.date='';PF.src='';PF.page=1;
+    document.getElementById('f-q').value='';
+    document.getElementById('f-date').value='';
+    document.getElementById('f-src').value='';
+    renderPrompts();
+  });
+  renderPrompts();
+}
+
+function filterPrompts(){
+  const q=PF.q.toLowerCase();
+  const isClaudeCommand=r=>r.source==='claude' && /^\/?[a-z][a-z0-9:_-]*(?:\s|$)/i.test(r.text.trim());
+  return ALL_PROMPTS.filter(r=>
+    !isClaudeCommand(r) &&
+    (!q || r.text.toLowerCase().includes(q)) &&
+    (!PF.date || r.ts.slice(0,10)===PF.date) &&
+    (!PF.src || r.source===PF.src));
+}
+
+function renderPrompts(){
+  const rows=filterPrompts();
+  const pages=Math.max(1,Math.ceil(rows.length/PAGE_SIZE));
+  if(PF.page>pages) PF.page=pages;
+  const start=(PF.page-1)*PAGE_SIZE;
+  const page=rows.slice(start,start+PAGE_SIZE);
+
+  const filtered=rows.length!==ALL_PROMPTS.length;
+  document.getElementById('f-count').textContent=
+    filtered?`筛出 ${rows.length} 条 / 共 ${ALL_PROMPTS.length} 条`
+            :`共 ${ALL_PROMPTS.length} 条`;
+
+  document.getElementById('p-table').innerHTML = rows.length===0
+    ? '<div class="empty">没有匹配的记录</div>'
+    : '<table><thead><tr><th style="width:150px">时间</th><th style="width:70px">来源</th><th>提示词</th><th style="width:80px">输入</th><th style="width:80px">输出</th></tr></thead><tbody>'+
+      page.map(r=>`<tr><td style="font-size:12px;white-space:nowrap">${r.ts}</td><td><span class="badge ${r.source==='codex'?'bc':'bi'}">${r.source==='codex'?'Codex':'Claude'}</span></td><td><div class="prompt-text">${esc(r.text.length>300?r.text.slice(0,300)+'…':r.text)}</div></td><td><span class="badge bi">${fmt(r.input)}</span></td><td><span class="badge bo">${fmt(r.output)}</span></td></tr>`).join('')+
+      '</tbody></table>';
+
+  document.getElementById('p-pager').innerHTML = rows.length===0 ? '' : `
+    <button ${PF.page<=1?'disabled':''} data-go="1">首页</button>
+    <button ${PF.page<=1?'disabled':''} data-go="${PF.page-1}">上一页</button>
+    <span>第 <input type="number" id="p-jump" min="1" max="${pages}" value="${PF.page}"> / ${pages} 页</span>
+    <button ${PF.page>=pages?'disabled':''} data-go="${PF.page+1}">下一页</button>
+    <button ${PF.page>=pages?'disabled':''} data-go="${pages}">末页</button>`;
+
+  document.querySelectorAll('#p-pager button[data-go]').forEach(b=>
+    b.addEventListener('click',()=>{PF.page=Number(b.dataset.go);renderPrompts();}));
+  const jump=document.getElementById('p-jump');
+  if(jump) jump.addEventListener('change',()=>{
+    const n=Number(jump.value);
+    PF.page=Math.min(pages,Math.max(1,isNaN(n)?1:n));
+    renderPrompts();
+  });
+}
+load();
+</script>
+</body>
+</html>
