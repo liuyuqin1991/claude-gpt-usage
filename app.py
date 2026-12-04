@@ -197,6 +197,10 @@ def empty_day():
 def yesterday_str():
     return (datetime.now(CST) - timedelta(days=1)).strftime("%Y-%m-%d")
 
+
+def today_str():
+    return datetime.now(CST).strftime("%Y-%m-%d")
+
 # 单条提问落盘上限；超出的基本是粘贴进去的审核/复核意见，直接截断
 PROMPT_MAX_CHARS = 500
 PROMPT_FILES = {
@@ -745,7 +749,7 @@ def rewrite_usage_records(daily):
 def write_dashboard(daily, total_sessions):
     """把卡片口径的汇总落到 dashboard.md，作为人可读的快照。
 
-    截止到昨天，与页面卡片完全同源；每次访问覆盖重写。
+    截止到今天，与页面卡片完全同源；每次访问覆盖重写。
     """
     s = build_summary(daily, total_sessions)
     cutoff = s["cutoff_date"]
@@ -754,7 +758,7 @@ def write_dashboard(daily, total_sessions):
 
     lines = [
         "# Dashboard 汇总\n\n",
-        "> 统计区间：%s ~ %s（含昨天，不含今天）\n" % (s["first_date"], cutoff),
+        "> 统计区间：%s ~ %s（含今天，截至当前同步时点）\n" % (s["first_date"], cutoff),
         "> 口径 %s，Claude + Codex 全含；每次打开页面按增量重算后覆盖本文件。\n\n" % APP_VERSION,
         "| 指标 | 数值 | 明细 |\n",
         "| --- | ---: | --- |\n",
@@ -916,7 +920,7 @@ def load_data():
     prompts = collapse_failed_resubmissions(prompts)
 
     # 每日/每会话的提问数一律从最终列表反推，保证「对话数 == 提示词条数」是结构性成立的
-    cutoff = yesterday_str()
+    cutoff = today_str()
     session_counts = defaultdict(int)
     for item in prompts:
         day = item["ts"][:10]
@@ -929,7 +933,7 @@ def load_data():
         session["messages"] = session_counts.get(session["id"], 0)
     sessions = [s for s in sessions if s["messages"] > 0]
 
-    # 会话数与其他卡片同口径：只数「昨天及更早」有提问的会话
+    # 会话数与其他卡片同口径：统计到当前日期
     claude_sessions = len({i["session"] for i in prompts
                            if i["source"] == "claude" and i["ts"][:10] <= cutoff})
     codex_sessions = sum(1 for data in codex_parts
@@ -970,12 +974,12 @@ def load_data():
 
 
 def build_summary(daily, total_sessions, reparsed=0):
-    """卡片口径：只统计「昨天及更早」，且 Claude + Codex 全含。
+    """卡片口径：统计至当前日期，且 Claude + Codex 全含。
 
     token 一律从 daily 反推 —— sessions 只装 Claude，且被 messages>0 过滤掉了
     「有消耗但无中文提问」的会话，用它汇总会同时漏掉 Codex 和那部分 Claude。
     """
-    cutoff = yesterday_str()
+    cutoff = today_str()
     days = {d: v for d, v in daily.items() if d <= cutoff}
 
     claude_input = sum(v["input"] for v in days.values())

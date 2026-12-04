@@ -25,6 +25,20 @@ class DisplayModelUsageTest(unittest.TestCase):
         self.assertEqual({"saved-model": 10}, display_model_usage(day, saved, current))
 
 
+class SummaryDateRangeTest(unittest.TestCase):
+    def test_summary_includes_current_day(self):
+        today = datetime.now(CST).strftime("%Y-%m-%d")
+        daily = {today: app.empty_day()}
+        daily[today]["codex_input"] = 500
+        daily[today]["codex_cache_read"] = 100
+
+        summary = app.build_summary(daily, total_sessions=1)
+
+        self.assertEqual(today, summary["cutoff_date"])
+        self.assertEqual(400, summary["total_input"])
+        self.assertEqual(100, summary["total_cache_read"])
+
+
 class CodexTokenAccountingTest(unittest.TestCase):
     def parse(self, entries):
         with tempfile.TemporaryDirectory() as tmp:
