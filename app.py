@@ -217,6 +217,9 @@ REMOTE_HOST = "10.10.10.197"
 REMOTE_USER_ROOT = r"C:\Users\test"
 REMOTE_ARCHIVE_DIR = os.path.join(ARCHIVE_DIR, "remote")
 USAGE_MD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "use.md")
+USAGE_TABLE_HEADER = "| Date | Tool | Conversations | Input Tokens | Output Tokens | Cache Tokens | Total Tokens |"
+USAGE_TABLE_DIVIDER = "| --- | --- | ---: | ---: | ---: | ---: | ---: |"
+USAGE_COLUMN = " Usage (Total / Claude / GPT) |"
 MODEL_MD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model.md")
 PROMPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
 DASHBOARD_MD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.md")
@@ -707,6 +710,48 @@ def has_usage(row):
         "codex_total",
     ))
 
+def format_daily_usage_cell(row):
+    if row is None:
+        return "—"
+    claude = row.get("claude_quota_usd", 0)
+    gpt = row.get("gpt_quota_usd", 0)
+    total = claude + gpt + row.get("glm_quota_usd", 0)
+    marker = "*" if row.get("unpriced_tokens") else ""
+    return f"{total / DAILY_QUOTA_USD:.2%}{marker} / {claude / DAILY_QUOTA_USD:.2%} / {gpt / DAILY_QUOTA_USD:.2%}"
+
+
+def write_usage_header(file):
+    file.write(f"# Daily Usage\n\n{USAGE_TABLE_HEADER}{USAGE_COLUMN}\n{USAGE_TABLE_DIVIDER} ---: |\n")
+
+
+def backfill_usage_column(daily):
+    if not os.path.exists(USAGE_MD):
+        return
+    with open(USAGE_MD, encoding="utf-8", newline="") as f:
+        lines = f.readlines()
+    if not any(line.rstrip("\r\n") == USAGE_TABLE_HEADER for line in lines):
+        return
+
+    for i, line in enumerate(lines):
+        content = line.rstrip("\r\n")
+        ending = line[len(content):]
+        if content == USAGE_TABLE_HEADER:
+            lines[i] = content + USAGE_COLUMN + ending
+        elif content == USAGE_TABLE_DIVIDER:
+            lines[i] = content + " ---: |" + ending
+        else:
+            match = re.match(r"\| (\d{4}-\d{2}-\d{2}) \| (Claude Code|Codex) \|", content)
+            if match:
+                day, tool = match.groups()
+                cell = format_daily_usage_cell(daily.get(day)) if tool == "Claude Code" else ""
+                lines[i] = f"{content} {cell} |{ending}"
+
+    tmp = USAGE_MD + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.writelines(lines)
+    os.replace(tmp, USAGE_MD)
+
+
 def format_daily_usage_rows(record_date, row):
     claude_conversations = row.get("conversations", 0)
     claude_input = row.get("input", 0)
@@ -719,14 +764,16 @@ def format_daily_usage_rows(record_date, row):
     codex_output = row.get("codex_output", 0)
     codex_cache = row.get("codex_cache_read", 0)
     codex_total = row.get("codex_total", 0) or (codex_input + codex_output)
+    usage = format_daily_usage_cell(row)
 
     return [
-        f"| {record_date} | Claude Code | {claude_conversations} | {claude_input} | {claude_output} | {claude_cache} | {claude_total} |\n",
-        f"| {record_date} | Codex | {codex_conversations} | {codex_input} | {codex_output} | {codex_cache} | {codex_total} |\n",
+        f"| {record_date} | Claude Code | {claude_conversations} | {claude_input} | {claude_output} | {claude_cache} | {claude_total} | {usage} |\n",
+        f"| {record_date} | Codex | {codex_conversations} | {codex_input} | {codex_output} | {codex_cache} | {codex_total} |  |\n",
     ]
 
 def append_pending_usage_records(daily):
     today = datetime.now(CST).strftime("%Y-%m-%d")
+    backfill_usage_column(daily)
     recorded_dates = recorded_usage_dates()
     latest_recorded_date = max(recorded_dates) if recorded_dates else None
     pending_dates = [
@@ -743,9 +790,7 @@ def append_pending_usage_records(daily):
     needs_header = not os.path.exists(USAGE_MD) or os.path.getsize(USAGE_MD) == 0
     with open(USAGE_MD, "a", encoding="utf-8", newline="\n") as f:
         if needs_header:
-            f.write("# Daily Usage\n\n")
-            f.write("| Date | Tool | Conversations | Input Tokens | Output Tokens | Cache Tokens | Total Tokens |\n")
-            f.write("| --- | --- | ---: | ---: | ---: | ---: | ---: |\n")
+            write_usage_header(f)
         for day in pending_dates:
             f.writelines(format_daily_usage_rows(day, daily[day]))
 
@@ -820,9 +865,7 @@ def rewrite_usage_records(daily):
         shutil.copy2(USAGE_MD, USAGE_MD + ".bak")
 
     with open(USAGE_MD, "w", encoding="utf-8", newline="\n") as f:
-        f.write("# Daily Usage\n\n")
-        f.write("| Date | Tool | Conversations | Input Tokens | Output Tokens | Cache Tokens | Total Tokens |\n")
-        f.write("| --- | --- | ---: | ---: | ---: | ---: | ---: |\n")
+        write_usage_header(f)
         for day in days:
             f.writelines(format_daily_usage_rows(day, daily[day]))
     return len(days)

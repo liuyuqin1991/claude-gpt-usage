@@ -132,7 +132,7 @@ class CodexTokenAccountingTest(unittest.TestCase):
         self.assertEqual(20, summary["codex_input"])
         self.assertEqual(20, summary["codex_output"])
         saved = app.format_daily_usage_rows("2026-11-12", row)[1]
-        self.assertTrue(saved.endswith("| 120 |\n"))
+        self.assertTrue(saved.endswith("| 120 |  |\n"))
 
 
 class PromptContentTest(unittest.TestCase):
