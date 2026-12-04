@@ -86,7 +86,7 @@ tr:hover td{background:#0f172a}
     <p id="updated">加载中...</p>
     <div class="legend"><span><i style="background:#38bdf8"></i>Claude</span><span><i style="background:#c084fc"></i>Codex</span></div>
   </div>
-  <button class="refresh" onclick="load()">刷新数据</button>
+  <button id="refresh" class="refresh" onclick="load()">刷新数据</button>
 </div>
 <div class="container">
   <div class="cards" id="cards"><div style="color:#64748b">加载中...</div></div>
@@ -145,10 +145,20 @@ function modelTooltip(models){
   return `<div class="model-tooltip" role="tooltip"><div class="model-tooltip-title">按模型 · 总 Token</div>${rows||'<div class="model-tooltip-empty">暂无模型数据</div>'}</div>`;
 }
 
-function load() {
-  fetch('/api/stats').then(r=>r.json()).then(d=>{
+async function load() {
+  const refresh=document.getElementById('refresh');
+  const updated=document.getElementById('updated');
+  if(refresh.disabled) return;
+  refresh.disabled=true;
+  const loadingHint=setTimeout(()=>{
+    updated.textContent='正在统计日志。首次重算历史用量可能需要几分钟。';
+  },3000);
+  try {
+    const response=await fetch('/api/stats');
+    if(!response.ok) throw new Error(`统计接口返回 HTTP ${response.status}`);
+    const d=await response.json();
     const s=d.summary;
-    document.getElementById('updated').textContent=
+    updated.textContent=
       '全部设备合计 · 按北京时间统计，含今天（截至 '+s.cutoff_date+'） · 最后更新 '+new Date().toLocaleString('zh-CN');
     const sp=split;
     document.getElementById('cards').innerHTML=`
@@ -174,7 +184,15 @@ function load() {
 
     ALL_PROMPTS=d.prompts.filter(isVisiblePrompt);
     buildPromptTab();
-  });
+  } catch(error) {
+    updated.textContent='统计数据加载失败，请点击「刷新数据」重试。';
+    const cards=document.getElementById('cards');
+    if(!cards.querySelector('.card')) cards.textContent='统计数据加载失败';
+    console.error(error);
+  } finally {
+    clearTimeout(loadingHint);
+    refresh.disabled=false;
+  }
 }
 
 // ---- 问答记录：筛选 + 分页 ----
