@@ -150,7 +150,40 @@ DASHBOARD_MD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboa
 # 按天缓存无法正确失效；而 (message.id, requestId) 去重键和提问 uuid 都不跨文件出现，
 # 所以按文件缓存的结果与全量扫描逐字节等价。
 CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".usage_cache.json")
-CACHE_VERSION = APP_VERSION
+EXCLUDED_DATES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "excluded_dates.json")
+with open(EXCLUDED_DATES_PATH, encoding="utf-8") as f:
+    EXCLUDED_DATES = frozenset(json.load(f))
+CACHE_VERSION = APP_VERSION + ":excluded=" + ",".join(sorted(EXCLUDED_DATES))
+
+
+def excluded_entry(entry):
+    ts = entry.get("timestamp") or (entry.get("snapshot") or {}).get("timestamp", "")
+    return to_cst(ts)[:10] in EXCLUDED_DATES
+
+
+def filtered_log_lines(path):
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                yield line
+                continue
+            if not excluded_entry(entry):
+                yield line
+
+
+def copy_filtered_log(src_path, dst_path):
+    lines = list(filtered_log_lines(src_path))
+    if os.path.exists(dst_path):
+        with open(dst_path, encoding="utf-8") as f:
+            if f.readlines() == lines:
+                return
+    tmp = dst_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.writelines(lines)
+    os.replace(tmp, dst_path)
+    shutil.copystat(src_path, dst_path)
 
 
 def empty_day():
@@ -188,7 +221,7 @@ def archive_jsonl_tree(src_root, dst_root):
                 should_copy = src_stat.st_size != dst_stat.st_size or src_stat.st_mtime > dst_stat.st_mtime
 
             if should_copy:
-                shutil.copy2(src_path, dst_path)
+                copy_filtered_log(src_path, dst_path)
         except Exception:
             continue
 
@@ -320,7 +353,8 @@ def parse_claude_file(jsonl_path):
 
     try:
         with open(jsonl_path, encoding="utf-8") as f:
-            lines = [json.loads(l) for l in f if l.strip()]
+            lines = [entry for l in f if l.strip()
+                     if not excluded_entry(entry := json.loads(l))]
     except Exception:
         return None
 
@@ -423,7 +457,8 @@ def parse_codex_file(jsonl_path):
                 if not line.strip():
                     continue
                 try:
-                    lines.append(json.loads(line))
+                    entry = json.loads(line)
+                    lines.append(entry)
                 except Exception:
                     continue
     except Exception:
@@ -441,6 +476,7 @@ def parse_codex_file(jsonl_path):
     current_record = None
     seen_in_turn = set()
     previous_usage = None
+    previous_usage_day = ""
     for entry in lines:
         payload = entry.get("payload", {})
         if entry.get("type") == "turn_context":
@@ -454,6 +490,9 @@ def parse_codex_file(jsonl_path):
                             and payload.get("type") == "message"
                             and payload.get("role") == "user")
         if is_event_user or is_response_user:
+            if excluded_entry(entry):
+                current_record = None
+                continue
             if is_response_user:
                 metadata = payload.get("internal_chat_message_metadata_passthrough") or {}
                 current_turn = metadata.get("turn_id") or current_turn
@@ -488,7 +527,8 @@ def parse_codex_file(jsonl_path):
         cumulative = info.get("total_token_usage")
         usage = info.get("last_token_usage") or {}
         if cumulative is not None:
-            if previous_usage is not None and all(
+            crossed_excluded_gap = any(previous_usage_day < date < day for date in EXCLUDED_DATES)
+            if previous_usage is not None and not crossed_excluded_gap and all(
                 cumulative.get(key, 0) >= previous_usage.get(key, 0)
                 for key in ("input_tokens", "output_tokens", "total_tokens")
             ):
@@ -496,9 +536,11 @@ def parse_codex_file(jsonl_path):
                 usage = {key: max(0, value - previous_usage.get(key, 0))
                          for key, value in cumulative.items()}
             previous_usage = cumulative
+            previous_usage_day = day
         elif usage:
             previous_usage = None
-        if not any(usage.values()):
+        # Keep the baseline across excluded dates to avoid charging their usage later.
+        if excluded_entry(entry) or not any(usage.values()):
             continue
         usage = dict(usage)
         # Cached input and reasoning output are subsets, not extra tokens.

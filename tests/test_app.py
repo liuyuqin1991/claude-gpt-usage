@@ -78,6 +78,20 @@ class CodexTokenAccountingTest(unittest.TestCase):
         data = self.parse([self.event(ts, last, last), self.event(ts, last, grown)])
         self.assertEqual(360, data["days"]["2026-11-12"]["codex_total"])
 
+    def test_midnight_and_excluded_dates_preserve_cumulative_baseline(self):
+        first = self.usage()
+        second = {key: value * 2 for key, value in first.items()}
+        third = {key: value * 3 for key, value in first.items()}
+        data = self.parse([
+            self.event("2026-10-05T15:59:00Z", first, first),
+            self.event("2026-10-05T16:00:00Z", first, second),
+            self.event("2026-10-06T16:00:00Z", first, second),
+            self.event("2026-10-06T16:01:00Z", first, third),
+        ])
+        self.assertEqual({"2026-10-06", "2026-10-07"}, set(data["days"]))
+        self.assertEqual(120, data["days"]["2026-10-06"]["codex_total"])
+        self.assertEqual(120, data["days"]["2026-10-07"]["codex_total"])
+
     def test_old_logs_and_cumulative_reset_use_last_request(self):
         ts = "2026-11-12T01:00:00Z"
         last = self.usage()
@@ -88,6 +102,14 @@ class CodexTokenAccountingTest(unittest.TestCase):
         ])
         self.assertEqual(360, data["days"]["2026-11-12"]["codex_total"])
 
+    def test_purged_excluded_dates_do_not_reappear_as_a_cumulative_jump(self):
+        last = self.usage()
+        data = self.parse([
+            self.event("2026-09-30T01:00:00Z", last, last),
+            self.event("2026-10-06T01:00:00Z", last, self.usage(10000, 2000, 8000, 500)),
+        ])
+        self.assertEqual(120, data["days"]["2026-10-06"]["codex_total"])
+
     def test_cache_and_reasoning_are_subsets_of_input_and_output(self):
         row = app.empty_day()
         row.update(codex_input=100, codex_output=20, codex_cache_read=80,
@@ -97,6 +119,78 @@ class CodexTokenAccountingTest(unittest.TestCase):
         self.assertEqual(20, summary["codex_output"])
         saved = app.format_daily_usage_rows("2026-11-12", row)[1]
         self.assertTrue(saved.endswith("| 120 |\n"))
+
+
+class ExcludedDatesTest(unittest.TestCase):
+    def test_archive_and_stats_exclude_dates_in_local_timezone(self):
+        def user(ts, uuid):
+            return {"type": "user", "timestamp": ts, "uuid": uuid,
+                    "message": {"content": "\u6d4b\u8bd5\u63d0\u95ee"}}
+
+        def assistant(ts, uuid):
+            return {"type": "assistant", "timestamp": ts, "parentUuid": uuid,
+                    "message": {"id": uuid, "model": "test-model",
+                                "usage": {"input_tokens": 10, "output_tokens": 20}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            # UTC boundaries must be interpreted as China Standard Time.
+            timestamps = ["2026-09-30T15:59:00Z", "2026-09-30T16:00:00Z",
+                          "2026-10-05T15:59:00Z", "2026-10-05T16:00:00Z"]
+            entries = [entry for i, ts in enumerate(timestamps)
+                       for entry in (user(ts, str(i)), assistant(ts, str(i)))]
+            entries.append({"type": "file-history-snapshot",
+                            "snapshot": {"timestamp": timestamps[1]}})
+            log = source / "session.jsonl"
+            log.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+            settings = {
+                "CLAUDE_DIR": str(source), "CODEX_DIR": str(root / "no-codex"),
+                "CLAUDE_ARCHIVE_DIR": str(root / "archive"),
+                "CODEX_ARCHIVE_DIR": str(root / "no-codex-archive"),
+                "REMOTE_ARCHIVE_DIR": str(root / "no-remote"),
+                "CACHE_PATH": str(root / "cache.json"),
+                "USAGE_MD": str(root / "use.md"), "MODEL_MD": str(root / "model.md"),
+                "DASHBOARD_MD": str(root / "dashboard.md"),
+                "PROMPTS_DIR": str(root / "prompts"),
+            }
+            with patch.multiple(app, **settings), patch.object(app, "sync_remote_logs"):
+                for _ in range(2):
+                    data = app.load_data()
+                    self.assertEqual({"2026-09-30", "2026-10-06"},
+                                     {row["date"] for row in data["daily"]})
+                    self.assertEqual(2, len(data["prompts"]))
+                    self.assertEqual(20, sum(row["input"] for row in data["daily"]))
+                    self.assertEqual(40, sum(row["output"] for row in data["daily"]))
+                archived = list(app.filtered_log_lines(root / "archive" / "session.jsonl"))
+                self.assertEqual(4, len(archived))
+                self.assertEqual(4, len((root / "archive" / "session.jsonl").read_text().splitlines()))
+                for day in app.EXCLUDED_DATES:
+                    self.assertFalse((root / "prompts" / day).exists())
+                    self.assertNotIn(day, (root / "use.md").read_text(encoding="utf-8"))
+                    self.assertNotIn(day, (root / "model.md").read_text(encoding="utf-8"))
+
+    def test_codex_prompt_and_tokens_on_excluded_date_are_removed(self):
+        entries = []
+        for ts in ("2026-10-05T15:59:00Z", "2026-10-05T16:00:00Z"):
+            entries.extend([
+                {"type": "turn_context", "timestamp": ts,
+                 "payload": {"turn_id": ts, "model": "test-model"}},
+                {"type": "event_msg", "timestamp": ts,
+                 "payload": {"type": "user_message", "message": "\u6d4b\u8bd5\u63d0\u95ee"}},
+                {"type": "event_msg", "timestamp": ts,
+                 "payload": {"type": "token_count", "info": {"last_token_usage": {
+                     "input_tokens": 10, "output_tokens": 20, "total_tokens": 30}}}},
+            ])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codex.jsonl"
+            path.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+            data = app.parse_codex_file(path)
+            self.assertEqual({"2026-10-06"}, set(data["days"]))
+            self.assertEqual(1, len(data["prompts"]))
+            self.assertEqual(10, data["days"]["2026-10-06"]["codex_input"])
+            self.assertEqual({"2026-10-06": {"test-model": 30}}, data["model_totals"])
 
 
 if __name__ == "__main__":
