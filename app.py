@@ -12,7 +12,7 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, send_file
 
 CST = timezone(timedelta(hours=8))
-APP_VERSION = "questions-v3-model-totals"
+APP_VERSION = "questions-v4-token-deltas"
 
 # ---------------------------------------------------------------------------
 # 「对话数」= 我本人在聊天框提交的 question 数
@@ -440,6 +440,7 @@ def parse_codex_file(jsonl_path):
     current_model = "unknown"
     current_record = None
     seen_in_turn = set()
+    previous_usage = None
     for entry in lines:
         payload = entry.get("payload", {})
         if entry.get("type") == "turn_context":
@@ -482,11 +483,31 @@ def parse_codex_file(jsonl_path):
         if not cst_dt:
             continue
 
-        usage = (payload.get("info") or {}).get("last_token_usage") or {}
+        day = cst_dt.strftime("%Y-%m-%d")
+        info = payload.get("info") or {}
+        cumulative = info.get("total_token_usage")
+        usage = info.get("last_token_usage") or {}
+        if cumulative is not None:
+            if previous_usage is not None and all(
+                cumulative.get(key, 0) >= previous_usage.get(key, 0)
+                for key in ("input_tokens", "output_tokens", "total_tokens")
+            ):
+                # Status updates can repeat last_token_usage without new usage.
+                usage = {key: max(0, value - previous_usage.get(key, 0))
+                         for key, value in cumulative.items()}
+            previous_usage = cumulative
+        elif usage:
+            previous_usage = None
+        if not any(usage.values()):
+            continue
+        usage = dict(usage)
+        # Cached input and reasoning output are subsets, not extra tokens.
+        usage["total_tokens"] = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+        if not usage["total_tokens"]:
+            continue
         if current_record is not None:
             current_record["input"] += usage.get("input_tokens", 0)
             current_record["output"] += usage.get("output_tokens", 0)
-        day = cst_dt.strftime("%Y-%m-%d")
         days[day]["codex_input"] += usage.get("input_tokens", 0)
         days[day]["codex_output"] += usage.get("output_tokens", 0)
         days[day]["codex_cache_read"] += usage.get("cached_input_tokens", 0)
@@ -570,9 +591,7 @@ def format_daily_usage_rows(record_date, row):
     codex_input = row.get("codex_input", 0)
     codex_output = row.get("codex_output", 0)
     codex_cache = row.get("codex_cache_read", 0)
-    codex_total = row.get("codex_total", 0) or (
-        codex_input + codex_output + codex_cache + row.get("codex_reasoning", 0)
-    )
+    codex_total = row.get("codex_total", 0) or (codex_input + codex_output)
 
     return [
         f"| {record_date} | Claude Code | {claude_conversations} | {claude_input} | {claude_output} | {claude_cache} | {claude_total} |\n",
@@ -926,7 +945,8 @@ def build_summary(daily, total_sessions, reparsed=0):
     codex_cache_read = sum(v["codex_cache_read"] for v in days.values())
     # 与 Claude 同口径的净输入：把缓存部分剥离出来
     codex_input_net = max(0, codex_input - codex_cache_read)
-    codex_output = sum(v["codex_output"] for v in days.values()) + sum(v["codex_reasoning"] for v in days.values())
+    # output_tokens already includes reasoning_output_tokens.
+    codex_output = sum(v["codex_output"] for v in days.values())
 
     return {
         "app_version": APP_VERSION,
