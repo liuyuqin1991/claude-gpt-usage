@@ -396,6 +396,41 @@ def file_stamp(path):
     return "%d:%d" % (st.st_size, int(st.st_mtime))
 
 
+def unique_claude_logs(paths):
+    # A worktree switch can copy an existing session into the new project.
+    # Compare only matching session names and keep files with distinct history.
+    sessions = defaultdict(list)
+    for path in paths:
+        sessions[os.path.basename(path)].append(path)
+
+    for copies in sessions.values():
+        if len(copies) == 1:
+            yield copies[0]
+            continue
+        try:
+            ordered = sorted(copies, key=os.path.getsize, reverse=True)
+        except OSError:
+            yield from copies
+            continue
+        retained = []
+        for path in ordered:
+            if any(is_log_prefix(path, longer) for longer in retained):
+                continue
+            retained.append(path)
+            yield path
+
+
+def is_log_prefix(path, longer_path):
+    try:
+        with open(path, "rb") as shorter, open(longer_path, "rb") as longer:
+            while chunk := shorter.read(1024 * 1024):
+                if chunk != longer.read(len(chunk)):
+                    return False
+            return True
+    except OSError:
+        return False
+
+
 def load_cache():
     try:
         with open(CACHE_PATH, encoding="utf-8") as f:
@@ -991,6 +1026,7 @@ def load_data():
     codex_files = sorted(glob.glob(os.path.join(CODEX_ARCHIVE_DIR, "**", "*.jsonl"), recursive=True))
     claude_files += sorted(glob.glob(os.path.join(REMOTE_ARCHIVE_DIR, "claude", "projects", "**", "*.jsonl"), recursive=True))
     codex_files += sorted(glob.glob(os.path.join(REMOTE_ARCHIVE_DIR, "codex", "sessions", "**", "*.jsonl"), recursive=True))
+    claude_files = list(unique_claude_logs(claude_files))
 
     claude_parts = []
     codex_parts = []

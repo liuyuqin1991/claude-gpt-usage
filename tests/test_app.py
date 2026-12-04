@@ -195,6 +195,23 @@ class PromptContentTest(unittest.TestCase):
                     self.assertEqual([question], [p["text"] for p in response.json["prompts"]])
 
 
+class ClaudeLogCopiesTest(unittest.TestCase):
+    def test_worktree_copies_only_count_the_longest_shared_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for project, content in (
+                ("original", b'{"id":1}\n'),
+                ("worktree", b'{"id":1}\n{"id":2}\n'),
+                ("other", b'{"id":3}\n'),
+            ):
+                path = Path(tmp) / project / "session.jsonl"
+                path.parent.mkdir()
+                path.write_bytes(content)
+                paths.append(path)
+
+            self.assertEqual(set(paths[1:]), set(app.unique_claude_logs(paths)))
+
+
 class ExcludedDatesTest(unittest.TestCase):
     def test_archive_and_stats_exclude_dates_in_local_timezone(self):
         def user(ts, uuid):
