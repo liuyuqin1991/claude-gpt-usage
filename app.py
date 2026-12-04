@@ -4,6 +4,9 @@ import re
 import sys
 import glob
 import shutil
+import base64
+import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, send_file
@@ -135,6 +138,9 @@ CODEX_DIR = os.path.expanduser("~/.codex/sessions")
 ARCHIVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage_archive")
 CLAUDE_ARCHIVE_DIR = os.path.join(ARCHIVE_DIR, "claude", "projects")
 CODEX_ARCHIVE_DIR = os.path.join(ARCHIVE_DIR, "codex", "sessions")
+REMOTE_HOST = "10.10.10.197"
+REMOTE_USER_ROOT = r"C:\Users\test"
+REMOTE_ARCHIVE_DIR = os.path.join(ARCHIVE_DIR, "remote")
 USAGE_MD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "use.md")
 MODEL_MD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model.md")
 PROMPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
@@ -189,6 +195,85 @@ def archive_jsonl_tree(src_root, dst_root):
 def archive_logs():
     archive_jsonl_tree(CLAUDE_DIR, CLAUDE_ARCHIVE_DIR)
     archive_jsonl_tree(CODEX_DIR, CODEX_ARCHIVE_DIR)
+    sync_remote_logs()
+
+
+def remote_file_manifest():
+    roots = [os.path.join(REMOTE_USER_ROOT, ".claude", "projects"),
+             os.path.join(REMOTE_USER_ROOT, ".codex", "sessions")]
+    root_list = ",".join("'" + path.replace("'", "''") + "'" for path in roots)
+    script = (
+        "$roots = @(" + root_list + "); "
+        "$rows = foreach ($root in $roots) { if (Test-Path -LiteralPath $root) { "
+        "Get-ChildItem -LiteralPath $root -Filter '*.jsonl' -File -Recurse | ForEach-Object { "
+        "$relative = $_.FullName.Substring($root.Length).TrimStart('\\'); "
+        "[PSCustomObject]@{ path=$root; relative=$relative; length=$_.Length; ticks=$_.LastWriteTimeUtc.Ticks } } } }; "
+        "$rows | ConvertTo-Json -Compress"
+    )
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    result = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", REMOTE_HOST,
+         "powershell.exe -NoProfile -EncodedCommand " + encoded],
+        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+    )
+    output = result.stdout.strip()
+    if not output:
+        return []
+    rows = json.loads(output)
+    return rows if isinstance(rows, list) else [rows]
+
+
+def remote_archive_path(row):
+    category = "claude" if row["path"].lower().endswith(".claude\\projects") else "codex"
+    rel_root = "projects" if category == "claude" else "sessions"
+    return os.path.join(REMOTE_ARCHIVE_DIR, category, rel_root,
+                        *row["relative"].replace("\\", "/").split("/"))
+
+
+def sync_remote_file(row):
+    destination = remote_archive_path(row)
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    temporary = destination + ".sync"
+    remote_path = row["path"].replace("\\", "/") + "/" + row["relative"].replace("\\", "/")
+    subprocess.run(
+        ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+         REMOTE_HOST + ":" + remote_path, temporary],
+        check=True, capture_output=True, timeout=120,
+    )
+    timestamp = int(row["ticks"]) / 10_000_000 - 62135596800
+    os.utime(temporary, (timestamp, timestamp))
+    os.replace(temporary, destination)
+
+
+def sync_remote_logs():
+    try:
+        rows = remote_file_manifest()
+    except Exception as exc:
+        print("远端日志暂不可用，继续使用已同步数据: %s" % exc, file=sys.stderr)
+        return
+
+    changed = []
+    for row in rows:
+        destination = remote_archive_path(row)
+        try:
+            stat = os.stat(destination)
+            timestamp = int(row["ticks"]) / 10_000_000 - 62135596800
+            if stat.st_size == int(row["length"]) and abs(stat.st_mtime - timestamp) < 1:
+                continue
+        except OSError:
+            pass
+        changed.append(row)
+
+    failures = 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(sync_remote_file, row) for row in changed]
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception:
+                failures += 1
+    if changed:
+        print("远端日志同步: %d 个文件，%d 个失败" % (len(changed) - failures, failures))
 
 
 def file_stamp(path):
@@ -715,6 +800,8 @@ def load_data():
 
     claude_files = sorted(glob.glob(os.path.join(CLAUDE_ARCHIVE_DIR, "**", "*.jsonl"), recursive=True))
     codex_files = sorted(glob.glob(os.path.join(CODEX_ARCHIVE_DIR, "**", "*.jsonl"), recursive=True))
+    claude_files += sorted(glob.glob(os.path.join(REMOTE_ARCHIVE_DIR, "claude", "projects", "**", "*.jsonl"), recursive=True))
+    codex_files += sorted(glob.glob(os.path.join(REMOTE_ARCHIVE_DIR, "codex", "sessions", "**", "*.jsonl"), recursive=True))
 
     claude_parts = []
     codex_parts = []
