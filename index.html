@@ -150,7 +150,7 @@ function load() {
       }).join('')+
       '</tbody></table>';
 
-    ALL_PROMPTS=d.prompts;
+    ALL_PROMPTS=d.prompts.filter(isVisiblePrompt);
     buildPromptTab();
   });
 }
@@ -197,11 +197,21 @@ function buildPromptTab(){
   renderPrompts();
 }
 
+function isVisiblePrompt(r){
+  const text=r.text.trim();
+  // Only hide standalone continuation commands; keep requests with concrete details.
+  const continuation=/^(?:(?:请\s*)?继续(?:吧|啊|呀|执行|进行|运行|下去)?|接着(?:吧|执行|进行|运行)?|(?:please\s+)?continue(?:\s+please)?|go\s+on|keep\s+going)[\s.!！。?？,，;；…]*$/i;
+  const delegatedTask=/^(?:身份\s*[:：]\s*)?你是任务[^\r\n]*的子任务\s*\S+/;
+  const internalTask=/^(?:taskId=[^\n]+[;；]\s*module=|你是\s*Codex\s*实施者[。\s]*阶段\s*[A-Z])/;
+  const claudeCommand=r.source==='claude' && /^\/?[a-z][a-z0-9:_-]*(?:\s|$)/i.test(text);
+  return !continuation.test(text) && !delegatedTask.test(text) &&
+    !internalTask.test(text) && !text.includes('<send_user_message_question_reply>') &&
+    !claudeCommand;
+}
+
 function filterPrompts(){
   const q=PF.q.toLowerCase();
-  const isClaudeCommand=r=>r.source==='claude' && /^\/?[a-z][a-z0-9:_-]*(?:\s|$)/i.test(r.text.trim());
   return ALL_PROMPTS.filter(r=>
-    !isClaudeCommand(r) &&
     (!q || r.text.toLowerCase().includes(q)) &&
     (!PF.date || r.ts.slice(0,10)===PF.date) &&
     (!PF.src || r.source===PF.src));

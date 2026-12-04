@@ -41,7 +41,7 @@ OPS_COMMANDS = {
 
 # Codex 在每条提交前自动拼接的 IDE 上下文抬头
 CODEX_IDE_CTX_RE = re.compile(
-    r"^#\s*Context from my IDE setup:.*?##\s*My request for Codex:", re.DOTALL
+    r"^#\s*Context from my IDE setup:.*?##\s*My request(?: for Codex)?:", re.DOTALL
 )
 
 
@@ -96,6 +96,8 @@ def claude_question_text(entry):
 def codex_question_text(payload):
     """取出 Codex 一次聊天框提交的正文；非提问返回 None。"""
     text = CODEX_IDE_CTX_RE.sub("", payload.get("message") or "").strip()
+    if is_internal_question_reply(text):
+        return None
     if not text or not ZH_RE.search(text):
         return None
     return text
@@ -122,6 +124,27 @@ def codex_response_item_text(payload):
             if isinstance(block, dict) and block.get("type") == "input_text"
         )
     return codex_question_text({"message": raw})
+
+
+def is_internal_question_reply(text):
+    """内部交互回执不是用户提示词，不应出现在问答记录中。"""
+    text = (text or "").strip()
+    return (
+        text.startswith("<send_user_message_question_reply>")
+        or bool(re.match(r"^taskId=[^\n]+[;；]\s*module=", text))
+        or bool(re.match(r"^你是\s*Codex\s*实施者[。\s]*阶段\s*[A-Z]", text))
+    )
+
+def is_automated_agent_prompt(text):
+    """Recognize dispatched agent tasks without hiding user discussions of agents."""
+    text = (text or "").strip()
+    return bool(
+        re.match(r"^身份\s*[:：]\s*你是[^\n]*\bagent\b", text, re.IGNORECASE)
+        and re.search(r"本次运行的编号\s*是\s*\S+", text)
+        and re.search(r"(?:^|\n)\s*目标\s*[:：]", text)
+        and re.search(r"(?:^|\n)\s*规则\s*[:：]", text)
+    )
+
 
 def to_cst(ts):
     if not ts:
@@ -917,7 +940,15 @@ def load_data():
                 model_totals[day][model] += total
         prompts.extend(dict(p) for p in data["prompts"])
 
+    # 缓存中也可能保留旧版未清理的 IDE 上下文和自动任务提示词。
+    for p in prompts:
+        if p["source"] == "codex":
+            p["text"] = CODEX_IDE_CTX_RE.sub("", p["text"]).strip()
     prompts = collapse_failed_resubmissions(prompts)
+    # Codex 的 request_user_input 回执会以伪提示词形式写入日志，隐藏它们。
+    prompts = [p for p in prompts
+               if not is_internal_question_reply(p.get("text"))
+               and not is_automated_agent_prompt(p.get("text"))]
 
     # 每日/每会话的提问数一律从最终列表反推，保证「对话数 == 提示词条数」是结构性成立的
     cutoff = today_str()

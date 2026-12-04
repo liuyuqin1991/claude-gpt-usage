@@ -135,6 +135,32 @@ class CodexTokenAccountingTest(unittest.TestCase):
         self.assertTrue(saved.endswith("| 120 |\n"))
 
 
+class PromptContentTest(unittest.TestCase):
+    def test_agent_dispatch_detection_preserves_user_discussions(self):
+        for role in ("编卡", "拆分步骤", "审卡"):
+            task = (f"身份：你是 FSU {role} agent，本次运行的编号是 run-123。\n"
+                    "目标：完成本轮任务。\n规则：先读 task.json。")
+            self.assertTrue(app.is_automated_agent_prompt(task))
+        for text in (None, "", "我要开发一个 agent 来做这个工作",
+                     "身份：你是 FSU agent，帮我设计提示词",
+                     "请检查这个任务：\n身份：你是 FSU agent，本次运行的编号是 run-123。\n目标：检查\n规则：先读文件"):
+            self.assertFalse(app.is_automated_agent_prompt(text))
+
+    def test_codex_cleans_both_ide_headers(self):
+        for header in ("My request", "My request for Codex"):
+            raw = "# Context from my IDE setup:\n## Active file: SKILL.md\n## " + header + ":\n请修复页面"
+            self.assertEqual("请修复页面", app.codex_question_text({"message": raw}))
+
+    def test_codex_hides_automated_tasks_and_question_replies(self):
+        for raw in (
+            "taskId=E-20261106；module=general-chart-designer-V2；run=123；阶段=E；角色=codex。只执行本阶段",
+            "你是 Codex 实施者。阶段 A，模块 chart，run 123。",
+            '<send_user_message_question_reply>自动回执</send_user_message_question_reply>',
+        ):
+            self.assertIsNone(app.codex_question_text({"message": raw}))
+        self.assertEqual("请检查 taskId=123 的任务", app.codex_question_text({"message": "请检查 taskId=123 的任务"}))
+
+
 class ExcludedDatesTest(unittest.TestCase):
     def test_archive_and_stats_exclude_dates_in_local_timezone(self):
         def user(ts, uuid):
