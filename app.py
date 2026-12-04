@@ -12,7 +12,59 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, send_file
 
 CST = timezone(timedelta(hours=8))
-APP_VERSION = "questions-v4-token-deltas"
+APP_VERSION = "questions-v5-model-costs"
+
+# Standard API prices in USD per million tokens: input, output, cache read, cache write.
+# https://platform.claude.com/docs/en/about-claude/pricing
+# https://developers.openai.com/api/docs/pricing
+# https://docs.z.ai/guides/overview/pricing
+MODEL_RATES = {
+    "claude-fable-5-2": (8, 40, .20, 10),
+    "claude-fable-5-1": (10, 50, .25, 12.5),
+    "claude-opus-5-5": (4, 20, .20, 5),
+    "claude-opus-5": (5, 25, .50, 6.25),
+    "claude-opus-4-8": (5, 25, .50, 6.25),
+    "claude-opus-4-7": (5, 25, .50, 6.25),
+    "claude-opus-4-6": (5, 25, .50, 6.25),
+    "claude-sonnet-5-5": (2, 10, .10, 2.5),
+    "claude-sonnet-5": (2, 10, .20, 2.5),
+    "claude-sonnet-4-6": (3, 15, .30, 3.75),
+    "claude-haiku-5-5": (.10, .50, .01, .125),
+    "claude-haiku-4-5": (1, 5, .10, 1.25),
+    "gpt-5.5": (5, 30, .50, 0),
+    "gpt-5.6-sol": (5, 30, .50, 0),
+    "gpt-5.6-terra": (2, 12, .20, 0),
+    "gpt-6.1-sol": (2, 10, .10, 0),
+    "gpt-6.2-astra": (8, 40, .40, 0),
+    "gpt-6.2-sol": (2, 10, .10, 0),
+    "gpt-6-astra": (10, 50, 1, 0),
+    "gpt-6-sol": (2, 10, .20, 0),
+    "glm-4.7": (.60, 2.20, .11, 0),
+    "glm-5.2": (1.40, 4.40, .26, 0),
+}
+PROVIDER_FACTORS = {"claude": .67, "gpt": .52636, "glm": 1}
+DAILY_QUOTA_USD = 500
+
+
+def add_quota_cost(row, model, inp, out, cache_read, cache_write=0, write_1h=0):
+    model = model.lower().rsplit("/", 1)[-1]
+    provider = model.split("-", 1)[0]
+    if provider == "claude":
+        model = model.replace(".", "-")
+    model = re.sub(r"-(?:thinking|\d{8}|\d{4}-\d{2}-\d{2})$", "", model)
+    rates = MODEL_RATES.get(model)
+    if rates is None:
+        row["unpriced_tokens"] = row.get("unpriced_tokens", 0) + inp + out + cache_read + cache_write
+        return
+    input_price, output_price, read_price, write_price = rates
+    if model == "claude-haiku-5-5" and inp + cache_read + cache_write > 100_000:
+        input_price, output_price, read_price, write_price = (.50, 2.50, .05, .625)
+    # Unspecified Claude cache writes use the 5-minute rate.
+    write_1h = min(cache_write, write_1h)
+    cost = (inp * input_price + out * output_price + cache_read * read_price
+            + (cache_write - write_1h) * write_price + write_1h * 2 * input_price)
+    key = provider + "_quota_usd"
+    row[key] = row.get(key, 0) + cost * PROVIDER_FACTORS[provider] / 1_000_000
 
 # ---------------------------------------------------------------------------
 # 「对话数」= 我本人在聊天框提交的 question 数
@@ -442,6 +494,9 @@ def parse_claude_file(jsonl_path):
                 days[day]["cache_write"] += cw
                 model = msg.get("model") or entry.get("model") or "unknown"
                 model_totals[day][model] += inp + out + cr + cw
+                cache_creation = usage.get("cache_creation") or {}
+                add_quota_cost(days[day], model, inp, out, cr, cw,
+                               cache_creation.get("ephemeral_1h_input_tokens", 0))
 
             cur_uuid = entry.get("parentUuid")
             key = None
@@ -583,6 +638,9 @@ def parse_codex_file(jsonl_path):
         days[day]["codex_reasoning"] += usage.get("reasoning_output_tokens", 0)
         days[day]["codex_total"] += usage.get("total_tokens", 0)
         model_totals[day][current_model] += usage.get("total_tokens", 0)
+        cached = usage.get("cached_input_tokens", 0)
+        add_quota_cost(days[day], current_model, max(0, usage.get("input_tokens", 0) - cached),
+                       usage.get("output_tokens", 0), cached)
 
     return {
         "days": dict(days),
@@ -918,6 +976,11 @@ def load_data():
     model_totals = defaultdict(lambda: defaultdict(int))
     sessions = []
     prompts = []
+
+    for data in claude_parts + codex_parts:
+        for day, vals in data["days"].items():
+            for key in ("claude_quota_usd", "gpt_quota_usd", "glm_quota_usd", "unpriced_tokens"):
+                daily[day][key] = daily[day].get(key, 0) + vals.get(key, 0)
 
     for data in claude_parts:
         sessions.append(dict(data["session"]))

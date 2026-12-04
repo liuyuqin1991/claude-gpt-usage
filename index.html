@@ -124,18 +124,21 @@ function fmt(n){
 function split(a,b){return `<span class="split"><span class="cc">${a}</span><span class="sep">/</span><span class="cx">${b}</span></span>`}
 function pair(a,b){return split(fmt(a||0),fmt(b||0))}
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
-function usagePercentages(claudeTotal,codexTotal){
-  const total=claudeTotal+codexTotal;
-  const totalPct=total/2e8*100;
-  if(totalPct<=100){
-    return {
-      total:Math.round(totalPct),
-      claude:(claudeTotal/2e8*100).toFixed(2),
-      codex:(codexTotal/2e8*100).toFixed(2)
-    };
-  }
-  const claudePct=Math.round(claudeTotal/total*10000)/100;
-  return {total:100,claude:claudePct.toFixed(2),codex:(100-claudePct).toFixed(2)};
+const DAILY_QUOTA_USD=500;
+function usagePercentages(row){
+  const claude=row.claude_quota_usd||0;
+  const gpt=row.gpt_quota_usd||0;
+  const glm=row.glm_quota_usd||0;
+  const total=claude+gpt+glm;
+  const percent=usd=>usd/DAILY_QUOTA_USD*100;
+  return {
+    width:Math.min(100,percent(total)),
+    total:percent(total).toFixed(2),
+    claude:percent(claude).toFixed(2),
+    gpt:percent(gpt).toFixed(2),
+    glm:glm?percent(glm).toFixed(2):'',
+    amount:total.toFixed(2)
+  };
 }
 function modelTooltip(models){
   const rows=(models||[]).map(m=>`<div class="model-rank"><span class="model-rank-name" title="${esc(m.name)}">${esc(m.name)}</span><span class="model-rank-total">${fmt(m.total)}</span></div>`).join('');
@@ -160,11 +163,12 @@ function load() {
         const claudeTotal=r.input+r.output+r.cache_read+r.cache_write;
         const codexTotal=r.codex_total||0;
         const total=claudeTotal+codexTotal;
-        const usage=usagePercentages(claudeTotal,codexTotal);
-        const pct=usage.total;
-        const claudePct=usage.claude;
-        const codexPct=usage.codex;
-        return `<tr><td>${r.date}</td><td>${pair(r.conversations,r.codex_conversations)}</td><td>${pair(r.input,r.codex_input_net)}</td><td>${pair(r.output,r.codex_output)}</td><td>${pair(r.cache_read,r.codex_cache_read)}</td><td class="total-cell"><strong style="color:#fbbf24">${fmt(total)}</strong>${modelTooltip(r.models)}</td><td><div class="bar-wrap"><div class="bar" style="width:${pct}%"></div></div><div class="usage-meta"><span class="usage-total">${pct}%</span><span class="usage-split">${split(claudePct+'%',codexPct+'%')}</span></div></td></tr>`;
+        const usage=usagePercentages(r);
+        const unpriced=r.unpriced_tokens||0;
+        const usageTitle=`$${usage.amount} / $${DAILY_QUOTA_USD}`
+          +(usage.glm?` | GLM ${usage.glm}%`:'')
+          +(unpriced?` | ${fmt(unpriced)} Token 未计价`:'');
+        return `<tr><td>${r.date}</td><td>${pair(r.conversations,r.codex_conversations)}</td><td>${pair(r.input,r.codex_input_net)}</td><td>${pair(r.output,r.codex_output)}</td><td>${pair(r.cache_read,r.codex_cache_read)}</td><td class="total-cell"><strong style="color:#fbbf24">${fmt(total)}</strong>${modelTooltip(r.models)}</td><td title="${esc(usageTitle)}"><div class="bar-wrap"><div class="bar" style="width:${usage.width}%"></div></div><div class="usage-meta"><span class="usage-total">${usage.total}%${unpriced?' *':''}</span><span class="usage-split">${split(usage.claude+'%',usage.gpt+'%')}</span></div></td></tr>`;
       }).join('')+
       '</tbody></table>';
 
