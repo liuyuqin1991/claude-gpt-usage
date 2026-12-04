@@ -160,6 +160,40 @@ class PromptContentTest(unittest.TestCase):
             self.assertIsNone(app.codex_question_text({"message": raw}))
         self.assertEqual("请检查 taskId=123 的任务", app.codex_question_text({"message": "请检查 taskId=123 的任务"}))
 
+    def test_stats_preserve_full_question_on_initial_and_cached_load(self):
+        question = "\u5b8c\u6574\u95ee\u9898\n" * 200 + '<script>literal text</script>'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            entry = {"type": "event_msg", "timestamp": "2026-09-30T01:00:00Z",
+                     "payload": {"type": "user_message", "message": question}}
+            (source / "session.jsonl").write_text(json.dumps(entry) + "\n", encoding="utf-8")
+            task = "身份：你是 FSU 编卡 agent，本次运行的编号是 run-123。\n目标：编卡。\n规则：先读 task.json。"
+            agent_entry = dict(entry, payload={"type": "user_message", "message": task})
+            (source / "agent.jsonl").write_text(json.dumps(agent_entry) + "\n", encoding="utf-8")
+            claude_source = root / "claude"
+            claude_source.mkdir()
+            claude_entry = {"type": "user", "timestamp": entry["timestamp"], "uuid": "agent",
+                            "message": {"content": task}}
+            (claude_source / "agent.jsonl").write_text(json.dumps(claude_entry) + "\n", encoding="utf-8")
+            settings = {
+                "CLAUDE_DIR": str(claude_source), "CODEX_DIR": str(source),
+                "CLAUDE_ARCHIVE_DIR": str(root / "no-claude-archive"),
+                "CODEX_ARCHIVE_DIR": str(root / "archive"),
+                "REMOTE_ARCHIVE_DIR": str(root / "no-remote"),
+                "CACHE_PATH": str(root / "cache.json"),
+                "USAGE_MD": str(root / "use.md"), "MODEL_MD": str(root / "model.md"),
+                "DASHBOARD_MD": str(root / "dashboard.md"),
+                "PROMPTS_DIR": str(root / "prompts"),
+            }
+            with patch.multiple(app, **settings), patch.object(app, "sync_remote_logs"):
+                client = app.app.test_client()
+                for _ in range(2):
+                    response = client.get("/api/stats")
+                    self.assertEqual(200, response.status_code)
+                    self.assertEqual([question], [p["text"] for p in response.json["prompts"]])
+
 
 class ExcludedDatesTest(unittest.TestCase):
     def test_archive_and_stats_exclude_dates_in_local_timezone(self):

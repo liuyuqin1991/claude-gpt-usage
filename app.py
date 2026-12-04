@@ -974,11 +974,6 @@ def load_data():
     append_pending_model_records(model_totals)
     write_daily_prompt_files(prompts)
 
-    # 落盘之后再统一截断，接口和 prompts/*.md 保持同一上限
-    for item in prompts:
-        if len(item["text"]) > PROMPT_MAX_CHARS:
-            item["text"] = item["text"][:PROMPT_MAX_CHARS].rstrip() + "…"
-
     sessions.sort(key=lambda x: x["last_active"], reverse=True)
     prompts.sort(key=lambda x: x["ts"], reverse=True)
     saved_model_totals = load_model_usage()

@@ -53,7 +53,17 @@ tr:hover td{background:#0f172a}
 .tab.active{background:#3b82f6;border-color:#3b82f6;color:#fff}
 .tab-content{display:none}
 .tab-content.active{display:block}
-.prompt-text{max-width:600px;word-break:break-all;white-space:pre-wrap;font-size:12px;color:#cbd5e1;line-height:1.5}
+.prompt-text{max-width:600px;word-break:break-all;white-space:pre-wrap;font-size:12px;color:#cbd5e1;line-height:1.5;cursor:pointer}
+.prompt-text:hover,.prompt-text:focus-visible{color:#f1f5f9;outline:1px solid #475569;outline-offset:4px;border-radius:2px}
+.prompt-preview{position:fixed;z-index:20;top:110px;right:16px;width:min(480px,calc(100vw - 32px));max-height:calc(100vh - 134px);display:flex;flex-direction:column;background:#172033;border:1px solid #475569;border-radius:10px;box-shadow:0 16px 40px rgba(0,0,0,.45);pointer-events:none}
+.prompt-preview[hidden]{display:none}
+.prompt-preview.pinned{pointer-events:auto}
+.prompt-preview-header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 16px;border-bottom:1px solid #334155}
+.prompt-preview-title{font-size:14px;font-weight:600}
+.prompt-preview-hint{font-size:12px;color:#94a3b8;margin-top:4px}
+.prompt-preview-close{border:0;border-radius:4px;background:transparent;color:#cbd5e1;font-size:22px;line-height:28px;width:28px;cursor:pointer}
+.prompt-preview-close:hover{background:#334155;color:#fff}
+.prompt-preview-body{padding:16px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.7}
 .filters{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
 .filters input,.filters select{background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;font-size:13px;padding:6px 10px;font-family:inherit}
 .filters input:focus,.filters select:focus{outline:none;border-color:#3b82f6}
@@ -89,8 +99,16 @@ tr:hover td{background:#0f172a}
     <div id="replies" class="tab-content"></div>
   </div>
 </div>
+<aside id="prompt-preview" class="prompt-preview" role="dialog" aria-modal="false" aria-labelledby="prompt-preview-title" hidden>
+  <div class="prompt-preview-header">
+    <div><div id="prompt-preview-title" class="prompt-preview-title">完整 Q</div><div id="prompt-preview-hint" class="prompt-preview-hint"></div></div>
+    <button id="prompt-preview-close" class="prompt-preview-close" type="button" aria-label="关闭完整 Q">×</button>
+  </div>
+  <div id="prompt-preview-body" class="prompt-preview-body"></div>
+</aside>
 <script>
 function switchTab(name) {
+  hidePromptPreview();
   document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['daily','replies'][i]===name));
   document.querySelectorAll('.tab-content').forEach(t=>t.classList.remove('active'));
   document.getElementById(name).classList.add('active');
@@ -159,6 +177,32 @@ function load() {
 const PAGE_SIZE=50;
 let ALL_PROMPTS=[];
 const PF={q:'',date:'',src:'',page:1};
+const promptPreview=document.getElementById('prompt-preview');
+const promptPreviewBody=document.getElementById('prompt-preview-body');
+let promptPreviewPinned=false;
+
+function showPromptPreview(text,pin=false){
+  if(promptPreviewPinned && !pin) return;
+  promptPreviewPinned=pin;
+  promptPreview.classList.toggle('pinned',pin);
+  if(promptPreviewBody.textContent!==text){
+    promptPreviewBody.textContent=text;
+    promptPreviewBody.scrollTop=0;
+  }
+  document.getElementById('prompt-preview-hint').textContent=
+    pin?'已固定 · 点击其他提示词切换内容':'点击提示词固定显示';
+  promptPreview.hidden=false;
+}
+
+function hidePromptPreview(){
+  if(!promptPreviewPinned) promptPreview.hidden=true;
+}
+
+document.getElementById('prompt-preview-close').addEventListener('click',()=>{
+  promptPreviewPinned=false;
+  promptPreview.hidden=true;
+  promptPreview.classList.remove('pinned');
+});
 
 function buildPromptTab(){
   document.getElementById('replies').innerHTML=`
@@ -218,6 +262,7 @@ function filterPrompts(){
 }
 
 function renderPrompts(){
+  hidePromptPreview();
   const rows=filterPrompts();
   const pages=Math.max(1,Math.ceil(rows.length/PAGE_SIZE));
   if(PF.page>pages) PF.page=pages;
@@ -232,8 +277,20 @@ function renderPrompts(){
   document.getElementById('p-table').innerHTML = rows.length===0
     ? '<div class="empty">没有匹配的记录</div>'
     : '<table><thead><tr><th style="width:150px">时间</th><th style="width:70px">来源</th><th>提示词</th><th style="width:80px">输入</th><th style="width:80px">输出</th></tr></thead><tbody>'+
-      page.map(r=>`<tr><td style="font-size:12px;white-space:nowrap">${r.ts}</td><td><span class="badge ${r.source==='codex'?'bc':'bi'}">${r.source==='codex'?'Codex':'Claude'}</span></td><td><div class="prompt-text">${esc(r.text.length>300?r.text.slice(0,300)+'…':r.text)}</div></td><td><span class="badge bi">${fmt(r.input)}</span></td><td><span class="badge bo">${fmt(r.output)}</span></td></tr>`).join('')+
+      page.map(r=>`<tr><td style="font-size:12px;white-space:nowrap">${r.ts}</td><td><span class="badge ${r.source==='codex'?'bc':'bi'}">${r.source==='codex'?'Codex':'Claude'}</span></td><td><div class="prompt-text" role="button" tabindex="0" aria-haspopup="dialog">${esc(r.text.length>300?r.text.slice(0,300)+'…':r.text)}</div></td><td><span class="badge bi">${fmt(r.input)}</span></td><td><span class="badge bo">${fmt(r.output)}</span></td></tr>`).join('')+
       '</tbody></table>';
+
+  document.querySelectorAll('#p-table .prompt-text').forEach((el,i)=>{
+    el.addEventListener('mouseenter',()=>showPromptPreview(page[i].text));
+    el.addEventListener('mouseleave',hidePromptPreview);
+    el.addEventListener('click',()=>showPromptPreview(page[i].text,true));
+    el.addEventListener('keydown',event=>{
+      if(event.key==='Enter' || event.key===' '){
+        event.preventDefault();
+        showPromptPreview(page[i].text,true);
+      }
+    });
+  });
 
   document.getElementById('p-pager').innerHTML = rows.length===0 ? '' : `
     <button ${PF.page<=1?'disabled':''} data-go="1">首页</button>
