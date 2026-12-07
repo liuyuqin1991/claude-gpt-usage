@@ -43,7 +43,9 @@ MODEL_RATES = {
     "glm-5.2": (1.40, 4.40, .26, 0),
 }
 PROVIDER_FACTORS = {"claude": .67, "gpt": .52636, "glm": 1}
-DAILY_QUOTA_USD = 500
+DAILY_QUOTA_CNY = 1000
+# Calibrated quota conversion from the existing pricing scale, not an exchange rate.
+QUOTA_CNY_PER_PRICED_USD = 2
 
 
 def add_quota_cost(row, model, inp, out, cache_read, cache_write=0, write_1h=0):
@@ -756,14 +758,18 @@ def has_usage(row):
         "codex_total",
     ))
 
+def quota_cost_cny(row, provider):
+    return row.get(f"{provider}_quota_usd", 0) * QUOTA_CNY_PER_PRICED_USD
+
+
 def format_daily_usage_cell(row):
     if row is None:
         return "—"
-    claude = row.get("claude_quota_usd", 0)
-    gpt = row.get("gpt_quota_usd", 0)
-    total = claude + gpt + row.get("glm_quota_usd", 0)
+    claude = quota_cost_cny(row, "claude")
+    gpt = quota_cost_cny(row, "gpt")
+    total = claude + gpt + quota_cost_cny(row, "glm")
     marker = "*" if row.get("unpriced_tokens") else ""
-    return f"{total / DAILY_QUOTA_USD:.2%}{marker} / {claude / DAILY_QUOTA_USD:.2%} / {gpt / DAILY_QUOTA_USD:.2%}"
+    return f"{total / DAILY_QUOTA_CNY:.2%}{marker} / {claude / DAILY_QUOTA_CNY:.2%} / {gpt / DAILY_QUOTA_CNY:.2%}"
 
 
 def write_usage_header(file):
@@ -1137,6 +1143,7 @@ def load_data():
         models=[{"name": name, "total": total} for name, total in
                 sorted(display_model_usage(k, saved_model_totals, model_totals).items(),
                        key=lambda item: item[1], reverse=True)],
+        **{f"{provider}_quota_cny": quota_cost_cny(v, provider) for provider in PROVIDER_FACTORS},
         **v,
     )
                   for k, v in sorted(daily.items(), reverse=True)]
@@ -1180,6 +1187,7 @@ def build_summary(daily, total_sessions, reparsed=0):
         "cwd": os.getcwd(),
         "archive_dir": ARCHIVE_DIR,
         "cutoff_date": cutoff,
+        "daily_quota_cny": DAILY_QUOTA_CNY,
         "reparsed_files": reparsed,
         "total_conversations": sum(v["conversations"] for v in days.values()),
         "total_codex_conversations": sum(v["codex_conversations"] for v in days.values()),
