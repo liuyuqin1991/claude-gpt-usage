@@ -187,7 +187,7 @@ class PromptContentTest(unittest.TestCase):
                 "DASHBOARD_MD": str(root / "dashboard.md"),
                 "PROMPTS_DIR": str(root / "prompts"),
             }
-            with patch.multiple(app, **settings), patch.object(app, "sync_remote_logs"):
+            with patch.multiple(app, **settings), patch.object(app, "sync_remote_logs", return_value=None):
                 client = app.app.test_client()
                 for _ in range(2):
                     response = client.get("/api/stats")
@@ -246,7 +246,7 @@ class ExcludedDatesTest(unittest.TestCase):
                 "DASHBOARD_MD": str(root / "dashboard.md"),
                 "PROMPTS_DIR": str(root / "prompts"),
             }
-            with patch.multiple(app, **settings), patch.object(app, "sync_remote_logs"):
+            with patch.multiple(app, **settings), patch.object(app, "sync_remote_logs", return_value=None):
                 for _ in range(2):
                     data = app.load_data()
                     self.assertEqual({"2026-09-30", "2026-10-06"},

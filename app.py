@@ -213,7 +213,7 @@ CODEX_DIR = os.path.expanduser("~/.codex/sessions")
 ARCHIVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage_archive")
 CLAUDE_ARCHIVE_DIR = os.path.join(ARCHIVE_DIR, "claude", "projects")
 CODEX_ARCHIVE_DIR = os.path.join(ARCHIVE_DIR, "codex", "sessions")
-REMOTE_HOST = "10.10.10.197"
+REMOTE_HOST = "10.10.10.33"
 REMOTE_USER_ROOT = r"C:\Users\test"
 REMOTE_ARCHIVE_DIR = os.path.join(ARCHIVE_DIR, "remote")
 USAGE_MD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "use.md")
@@ -310,7 +310,7 @@ def archive_jsonl_tree(src_root, dst_root):
 def archive_logs():
     archive_jsonl_tree(CLAUDE_DIR, CLAUDE_ARCHIVE_DIR)
     archive_jsonl_tree(CODEX_DIR, CODEX_ARCHIVE_DIR)
-    sync_remote_logs()
+    return sync_remote_logs()
 
 
 def remote_file_manifest():
@@ -351,13 +351,21 @@ def sync_remote_file(row):
     temporary = destination + ".sync"
     remote_path = row["path"].replace("\\", "/") + "/" + row["relative"].replace("\\", "/")
     subprocess.run(
-        ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+        ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
          REMOTE_HOST + ":" + remote_path, temporary],
-        check=True, capture_output=True, timeout=120,
+        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
     )
     timestamp = int(row["ticks"]) / 10_000_000 - 62135596800
     os.utime(temporary, (timestamp, timestamp))
     os.replace(temporary, destination)
+
+
+def remote_sync_error(exc):
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "sync_timeout"
+    if isinstance(exc, subprocess.CalledProcessError) and "timed out" in (exc.stderr or "").lower():
+        return "connection_timeout"
+    return "failed"
 
 
 def sync_remote_logs():
@@ -365,7 +373,7 @@ def sync_remote_logs():
         rows = remote_file_manifest()
     except Exception as exc:
         print("远端日志暂不可用，继续使用已同步数据: %s" % exc, file=sys.stderr)
-        return
+        return remote_sync_error(exc)
 
     changed = []
     for row in rows:
@@ -380,15 +388,18 @@ def sync_remote_logs():
         changed.append(row)
 
     failures = 0
+    errors = set()
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [pool.submit(sync_remote_file, row) for row in changed]
         for future in as_completed(futures):
             try:
                 future.result()
-            except Exception:
+            except Exception as exc:
                 failures += 1
+                errors.add(remote_sync_error(exc))
     if changed:
         print("远端日志同步: %d 个文件，%d 个失败" % (len(changed) - failures, failures))
+    return next((error for error in ("connection_timeout", "sync_timeout", "failed") if error in errors), None)
 
 
 def file_stamp(path):
@@ -1016,7 +1027,7 @@ def collapse_failed_resubmissions(prompts):
     return kept
 
 def load_data():
-    archive_logs()
+    sync_error = archive_logs()
 
     cache = load_cache()
     fresh = {}
@@ -1135,6 +1146,7 @@ def load_data():
 
     return {
         "summary": summary,
+        "remote_sync": {"host": REMOTE_HOST, "error": sync_error},
         "daily": daily_list,
         "sessions": sessions[:50],
         "prompts": prompts,

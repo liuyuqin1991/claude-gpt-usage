@@ -9,6 +9,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .header{background:#1e293b;padding:20px 32px;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center}
 .header h1{font-size:20px;font-weight:600;color:#f1f5f9}
 .header p{color:#cbd5e1;font-size:13px;margin-top:4px}
+.remote-status:not(:empty){display:inline-block;margin-left:12px;color:#fbbf24}
 button.refresh{padding:7px 16px;background:#3b82f6;border:none;border-radius:6px;color:#fff;font-size:13px;cursor:pointer}
 button.refresh:hover{background:#2563eb}
 .container{max-width:1300px;margin:0 auto;padding:24px 16px}
@@ -83,7 +84,7 @@ tr:hover td{background:#0f172a}
 <div class="header">
   <div>
     <h1>Claude Code / Codex使用统计</h1>
-    <p id="updated">加载中...</p>
+    <p><span id="updated">加载中...</span><span id="remote-status" class="remote-status" role="status"></span></p>
     <div class="legend"><span><i style="background:#38bdf8"></i>Claude</span><span><i style="background:#c084fc"></i>Codex</span></div>
   </div>
   <button id="refresh" class="refresh" onclick="load()">刷新数据</button>
@@ -148,6 +149,7 @@ function modelTooltip(models){
 async function load() {
   const refresh=document.getElementById('refresh');
   const updated=document.getElementById('updated');
+  const remoteStatus=document.getElementById('remote-status');
   if(refresh.disabled) return;
   refresh.disabled=true;
   const loadingHint=setTimeout(()=>{
@@ -160,6 +162,9 @@ async function load() {
     const s=d.summary;
     updated.textContent=
       '全部设备合计 · 按北京时间统计，含今天（截至 '+s.cutoff_date+'） · 最后更新 '+new Date().toLocaleString('zh-CN');
+    const remoteMessages={connection_timeout:'连接超时',sync_timeout:'同步超时',failed:'同步失败'};
+    const remoteMessage=remoteMessages[d.remote_sync?.error];
+    remoteStatus.textContent=remoteMessage?`${d.remote_sync.host} ${remoteMessage}，远程数据可能未更新`:'';
     const sp=split;
     document.getElementById('cards').innerHTML=`
       <div class="card"><div class="label">总提问次数</div><div class="value">${s.total_prompts}</div><div class="sub">${sp(s.total_conversations,s.total_codex_conversations)}<span class="aux">${s.total_sessions} 会话</span></div></div>
