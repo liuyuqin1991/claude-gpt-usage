@@ -136,6 +136,61 @@ class CodexTokenAccountingTest(unittest.TestCase):
 
 
 class PromptContentTest(unittest.TestCase):
+    def test_export_hides_credentials_and_preserves_surrounding_question(self):
+        token = "glpat-" + "a" * 24
+        question = f"这个 token {token} 可以使用吗？"
+        self.assertEqual("这个 token [凭据已隐藏] 可以使用吗？", app.redact_prompt_secrets(question))
+        self.assertEqual("如何配置 API key？", app.redact_prompt_secrets("如何配置 API key？"))
+
+    def test_dispatch_templates_and_user_quotes(self):
+        tasks = (
+            "You are running as a local coding agent for a Multica workspace.\n"
+            "Your assigned issue ID is: abc\nmultica issue get abc --output json",
+            "You are running as a local coding agent for a Multica workspace.\n"
+            "Your assigned issue ID is: abc\n[NEW COMMENT] 请继续",
+            "身份：你是这一轮审核里的界面会话，本次运行的编号是 run-123。\n目标：复审。\n规则：先读 task-ui.json。",
+            "身份：FSU 代码开发与自审 agent 的开发实现者。\n"
+            "本阶段任务说明文件：D:\\fsu-test\\multica-shell-trial\\chain\\FE-260\\coding\\task.json",
+            "身份：FSU 开发计划修订者。\n本次修订任务文件是 D:\\fsu-test\\multica-shell-trial\\chain\\FE-260\\plan\\task.json",
+            "上一次调用因为模型服务或网络故障中断了（stream disconnected），任务还没做完。请接着本会话已有的进度继续。",
+            "设计已受理：80 条测试用例。sourceText 已列出断言。现在按 role.md 和 card.md 编卡，运行 selfCheck。",
+            "校验未通过，结果见下。只改指出的问题，重新自检通过后再输出回执；已经做过的界面操作不要重做。",
+        )
+        for task in tasks:
+            with self.subTest(task=task[:50]):
+                self.assertTrue(app.is_automated_agent_prompt(task))
+                self.assertFalse(app.is_automated_agent_prompt("帮我检查下面的提示词：\n" + task))
+        for question in (
+            "我是直接通过工作流来做各个agent的衔接，我看它有很多子任务，是怎么衔接流程的？",
+            "再做 FS3X-18232", "继续", "Please review this change. 为什么这样改？",
+            "你再复核下面的审核意见：\n" + "必须修改这个问题。\n" * 100,
+        ):
+            self.assertFalse(app.is_automated_agent_prompt(question))
+
+    def test_codex_subagent_history_is_hidden_without_losing_usage(self):
+        ts = "2026-12-10T01:00:00Z"
+        question = "现在有个任务，需要整理测试用例和自动化脚本"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            for source, cwd, expected in (
+                ("vscode", "D:/project", [question]),
+                ("exec", "D:/project", [question]),
+                ("exec", "D:/fsu-test/schema-probe", []),
+                ({"subagent": {"thread_spawn": {"depth": 1}}}, "D:/project", []),
+            ):
+                records = [
+                    {"type": "session_meta", "payload": {"source": source, "cwd": cwd}},
+                    {"type": "event_msg", "timestamp": ts,
+                     "payload": {"type": "user_message", "message": question}},
+                    {"type": "event_msg", "timestamp": ts, "payload": {
+                        "type": "token_count", "info": {"last_token_usage": {
+                            "input_tokens": 100, "output_tokens": 20}}}},
+                ]
+                path.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+                parsed = app.parse_codex_file(path)
+                self.assertEqual(expected, [r["text"] for r in parsed["prompts"]])
+                self.assertEqual(120, parsed["days"]["2026-12-10"]["codex_total"])
+
     def test_agent_dispatch_detection_preserves_user_discussions(self):
         for role in ("编卡", "拆分步骤", "审卡"):
             task = (f"身份：你是 FSU {role} agent，本次运行的编号是 run-123。\n"

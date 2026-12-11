@@ -12,7 +12,7 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, send_file
 
 CST = timezone(timedelta(hours=8))
-APP_VERSION = "questions-v5-model-costs"
+APP_VERSION = "questions-v6-human-prompts"
 
 # Standard API prices in USD per million tokens: input, output, cache read, cache write.
 # https://platform.claude.com/docs/en/about-claude/pricing
@@ -191,13 +191,84 @@ def is_internal_question_reply(text):
 
 def is_automated_agent_prompt(text):
     """Recognize dispatched agent tasks without hiding user discussions of agents."""
+    return automated_prompt_reason(text) is not None
+
+
+def automated_prompt_reason(text):
+    """Only match dispatch envelopes, never language, length or agent mentions."""
     text = (text or "").strip()
-    return bool(
-        re.match(r"^身份\s*[:：]\s*你是[^\n]*\bagent\b", text, re.IGNORECASE)
-        and re.search(r"本次运行的编号\s*是\s*\S+", text)
-        and re.search(r"(?:^|\n)\s*目标\s*[:：]", text)
-        and re.search(r"(?:^|\n)\s*规则\s*[:：]", text)
-    )
+    if is_internal_question_reply(text):
+        return "internal-reply-or-dispatch"
+    if (text.startswith("You are running as a local coding agent for a Multica workspace.")
+            and "Your assigned issue ID is:" in text
+            and ("multica issue get" in text or "[NEW COMMENT]" in text)):
+        return "multica-dispatch"
+    if (re.match(r"^身份\s*[:：]", text)
+            and re.search(r"(?:^|\n)\s*目标\s*[:：]", text)
+            and re.search(r"(?:^|\n)\s*规则\s*[:：]", text)
+            and (re.search(r"本次运行的编号\s*是\s*\S+", text)
+                 or re.match(r"^身份\s*[:：]\s*你是任务[^\n]+的子任务\s", text))):
+        return "stage-dispatch"
+    if (re.match(r"^身份\s*[:：]\s*FSU (?:开发计划修订者|代码开发(?:与自审)? agent 的)", text)
+            and re.search(r"(?:task|commit-task)\.json", text)
+            and "multica-shell-trial" in text):
+        return "coding-dispatch"
+    if (text.startswith("# fsu-dev 任务单：")
+            and "身份：你是 run " in text and "的子任务 " in text):
+        return "fsu-dev-dispatch"
+    if (re.match(r"^taskId=[^\n]+[;；]\s*module=", text)
+            or re.match(r"^你是\s*Codex\s*实施者[。\s]*阶段\s*[A-Z]", text)):
+        return "legacy-stage-dispatch"
+    if (re.match(r"^这是你复现 FS3X-\d+ 的那个会话。", text)
+            and "本次运行编号" in text and "规则：先读" in text):
+        return "verification-dispatch"
+    if (text.startswith("修复自审意见。必须使用已有开发会话 ")
+            and "任务单：" in text and "multica-shell-trial" in text):
+        return "review-repair"
+    if (text.startswith("上一次调用因为模型服务或网络故障中断了（")
+            and "请接着本会话已有的进度继续" in text):
+        return "automatic-retry"
+    if (text.startswith("设计已受理：") and "sourceText" in text
+            and "selfCheck" in text and "现在按 role.md 和 card.md" in text):
+        return "card-design-accepted"
+    if text.startswith("阻断申请没有通过核验，不算阻断。逐条补齐"):
+        return "block-validation"
+    if (text.startswith("阻断申请通过了核验，按规定先质询一次。")
+            and "challengeReplies" in text):
+        return "block-challenge"
+    if text.startswith("校验未通过，结果见下。只改指出的问题，重新自检通过后再输出回执；已经做过的界面操作不要重做。"):
+        return "validation-feedback"
+    if (text.startswith("你刚才提交的结果没有通过验收，原文如下。")
+            and "重新提交回执" in text and "UI 动作不重放" in text):
+        return "acceptance-feedback"
+    if (text.startswith("脚本已通过校验，但 FSU 没有停在工程选择页：")
+            and "不要改代码，然后重新输出回执" in text):
+        return "environment-feedback"
+    if (text.startswith("环境记录已通过校验，但程序看到 FSU 还不能开始编卡：")
+            and "environment.md" in text):
+        return "environment-feedback"
+    if (text.startswith("继续：还有 ") and "张卡没有编写（" in text
+            and "全部写完并逐卡自审后运行完整自检，通过后再输出回执" in text):
+        return "card-continuation"
+    if (text.startswith("这是接口连通性测试，不要读写任何文件、不要执行命令。")
+            and "outcome=blocked" in text and "reportMarkdown=测试" in text):
+        return "schema-probe"
+    return None
+
+
+def codex_automation_reason(metadata):
+    """Session provenance supplements text detection for inherited/probe prompts."""
+    source = metadata.get("source")
+    if isinstance(source, dict) and "subagent" in source:
+        return "subagent-session"
+    cwd = (metadata.get("cwd") or "").replace("\\", "/").lower()
+    if source == "exec" and any(part in cwd for part in (
+        "/.skill-tests/", "/schema-probe", "/codex-model-probe",
+        "/.tmp-jira/", "/fsu-explore-dev/library-ab/",
+        "/multica-shell-trial/chain-setup", "/tests/.tmp/smoke/",
+    )):
+        return "automated-probe-session"
+    return None
 
 
 def to_cst(ts):
@@ -283,6 +354,16 @@ def today_str():
 
 # 单条提问落盘上限；超出的基本是粘贴进去的审核/复核意见，直接截断
 PROMPT_MAX_CHARS = 500
+PROMPT_SECRET_RE = re.compile(
+    r"(?:glpat-[A-Za-z0-9_.-]{12,}|ghp_[A-Za-z0-9]{20,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})"
+)
+
+
+def redact_prompt_secrets(text):
+    return PROMPT_SECRET_RE.sub("[凭据已隐藏]", text)
+
+
 PROMPT_FILES = {
     "claude": ("prompt-claude.md", "Claude Code"),
     "codex": ("prompt-codex.md", "Codex"),
@@ -598,6 +679,10 @@ def parse_codex_file(jsonl_path):
         return None
 
     failed_turns = set()
+    automated_session = any(
+        codex_automation_reason(entry.get("payload") or {})
+        for entry in lines if entry.get("type") == "session_meta"
+    )
     for entry in lines:
         payload = entry.get("payload") or {}
         if entry.get("type") == "event_msg" and payload.get("type") == "task_complete":
@@ -623,6 +708,9 @@ def parse_codex_file(jsonl_path):
                             and payload.get("type") == "message"
                             and payload.get("role") == "user")
         if is_event_user or is_response_user:
+            if automated_session:
+                current_record = None
+                continue
             if excluded_entry(entry):
                 current_record = None
                 continue
@@ -881,6 +969,8 @@ def write_daily_prompt_files(prompts):
     today = datetime.now(CST).strftime("%Y-%m-%d")
     grouped = defaultdict(list)
     for item in prompts:
+        if is_automated_agent_prompt(item.get("text")):
+            continue
         day = item["ts"][:10]
         if len(day) == 10 and day < today:
             grouped[(day, item["source"])].append(item)
@@ -901,7 +991,7 @@ def write_daily_prompt_files(prompts):
             f.write("> 共 %d 条；仅本人在聊天框提交的内容，不含 AI 回答，单条超 %d 字截断。\n\n"
                     % (len(items), PROMPT_MAX_CHARS))
             for idx, item in enumerate(items, 1):
-                text = item["text"]
+                text = redact_prompt_secrets(item["text"])
                 if len(text) > PROMPT_MAX_CHARS:
                     text = text[:PROMPT_MAX_CHARS].rstrip() + "…"
                 f.write("## %d. %s\n\n%s\n\n" % (idx, item["ts"][11:16], text.strip()))
@@ -1101,6 +1191,7 @@ def load_data():
 
     # 缓存中也可能保留旧版未清理的 IDE 上下文和自动任务提示词。
     for p in prompts:
+        p["text"] = redact_prompt_secrets(p["text"])
         if p["source"] == "codex":
             p["text"] = CODEX_IDE_CTX_RE.sub("", p["text"]).strip()
     prompts = collapse_failed_resubmissions(prompts)
